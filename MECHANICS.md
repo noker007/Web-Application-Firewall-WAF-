@@ -244,6 +244,32 @@ AutoScan=0             自动扫描档位
 - **去掉「加入云安全计划」**：设置页删除该项（云端服务器已下线），`cloud_plan`
   字段从数据模型中移除；旧 state.json 里的该字段会被 serde 忽略。
 
+## 系统补丁与病毒库（1.6 新增）
+
+### Windows 补丁（Windows Update Agent）
+
+- 接口：WUA COM（wuapi.dll）：`IUpdateSession` → `IUpdateSearcher`
+  （`Search("IsInstalled=0 and IsHidden=0 and Type='Software'")`）→
+  `IUpdateDownloader` → `IUpdateInstaller`。Rust 侧用 windows crate 的
+  `Win32::System::UpdateAgent`。
+- 行为：所有 COM 调用都在后台线程（MTA）执行，界面通过通道接收进度和
+  结果；可切换 Microsoft Update（服务 ID
+  `7971f918-a847-4430-9279-4a52d1efe18d`，WSUS 组策略下无效）；
+  安装需要管理员权限，界面检测高完整性令牌并提供 UAC 提权重启；
+  安装后若要求重启只提示，不自动重启。
+- 命令行：`--wu-scan` 只查询并打印（无需图形界面）。
+
+### 病毒库（ClamAV）
+
+- 配置项：freshclam 路径、病毒库目录、更新镜像、HTTP 代理（host:port）。
+- 状态：读取 main/daily/bytecode 的 512 字节头部
+  （`ClamAV-VDB:<构建时间>:<版本>:…`）显示版本与日期。
+- 更新：按配置生成 `freshclam.conf`（DatabaseDirectory / DatabaseMirror /
+  HTTPProxyServer / HTTPProxyPort），后台运行 `freshclam --stdout`，
+  输出原样显示。
+- 离线导入：校验 `.cvd/.cld` 头部 → 旧库备份为 `<name>.bak-<时间>` →
+  拷贝到病毒库目录。
+
 ## 数值一览
 
 见 mechanics.json（同一份数值的机器可读版）。

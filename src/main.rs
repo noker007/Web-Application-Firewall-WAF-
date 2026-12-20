@@ -209,6 +209,18 @@ struct Settings {
     /// 发现篡改时自动从备份恢复
     #[serde(default)]
     ft_auto_restore: bool,
+    /// freshclam 可执行文件路径
+    #[serde(default = "default_freshclam_path")]
+    freshclam_path: String,
+    /// ClamAV 病毒库目录
+    #[serde(default = "default_clamav_db_dir")]
+    clamav_db_dir: String,
+    /// 病毒库更新镜像（留空使用官方 database.clamav.net）
+    #[serde(default)]
+    clamav_mirror: String,
+    /// 病毒库下载代理 host:port（例如 127.0.0.1:7897）
+    #[serde(default)]
+    clamav_proxy: String,
 }
 
 fn default_cc_window() -> u32 {
@@ -228,6 +240,26 @@ fn default_ft_exts() -> String {
 }
 fn default_ft_interval() -> u32 {
     30
+}
+fn default_freshclam_path() -> String {
+    #[cfg(windows)]
+    {
+        r"C:\Program Files\ClamAV\freshclam.exe".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        "/usr/bin/freshclam".to_string()
+    }
+}
+fn default_clamav_db_dir() -> String {
+    #[cfg(windows)]
+    {
+        r"C:\Program Files\ClamAV\database".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        "/var/lib/clamav".to_string()
+    }
 }
 
 impl Default for Settings {
@@ -249,6 +281,10 @@ impl Default for Settings {
             ft_exts: default_ft_exts(),
             ft_check_minutes: default_ft_interval(),
             ft_auto_restore: false,
+            freshclam_path: default_freshclam_path(),
+            clamav_db_dir: default_clamav_db_dir(),
+            clamav_mirror: String::new(),
+            clamav_proxy: String::new(),
         }
     }
 }
@@ -964,6 +1000,307 @@ struct WafAutoHit {
     rule: String,
     risk: String,
     action: String,
+}
+
+// ---------------------------------------------------------------- Windows 补丁（WUA）
+//
+// 通过 Windows Update Agent 的 COM 接口（wuapi.dll）查询、下载、安装系统补丁：
+// IUpdateSession -> IUpdateSearcher（查询）-> IUpdateDownloader（下载）
+// -> IUpdateInstaller（安装）。需要管理员权限；wuauserv 服务状态会影响结果；
+// 组策略指向 WSUS 时只认 WSUS 里的补丁。COM 调用都是阻塞的，全部放在后台
+// 线程执行，结果通过通道回传界面。
+
+/// 一条可用补丁。
+#[derive(Clone)]
+struct PatchInfo {
+    title: String,
+    kb: String,
+    severity: String,
+    downloaded: bool,
+}
+
+/// 补丁后台任务的回传消息。
+enum PatchMsg {
+    Status(String),
+    Updates(Vec<PatchInfo>),
+    Done { summary: String, reboot: bool },
+    Error(String),
+}
+
+/// 补丁页的状态。
+#[derive(Default)]
+struct WuState {
+    rx: Option<std::sync::mpsc::Receiver<PatchMsg>>,
+    updates: Vec<PatchInfo>,
+    selected: std::collections::HashSet<usize>,
+    status: String,
+    busy: bool,
+    reboot: bool,
+    use_mu: bool,
+}
+
+/// 补丁查询/安装的后台线程：`titles` 为空表示只查询，否则下载并安装同名补丁。
+#[cfg(windows)]
+fn wu_worker(titles: Vec<String>, use_mu: bool, tx: std::sync::mpsc::Sender<PatchMsg>) {
+    use windows::Win32::Foundation::VARIANT_BOOL;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::UpdateAgent::{
+        orcSucceeded, ssOthers, IUpdateCollection, IUpdateSearcher, IUpdateSession, UpdateCollection,
+        UpdateSession,
+    };
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let inner = || -> Result<(), String> {
+        unsafe {
+            let session: IUpdateSession =
+                CoCreateInstance(&UpdateSession, None, CLSCTX_ALL).map_err(|e| format!("创建 WUA 会话失败：{}", e))?;
+            let searcher: IUpdateSearcher = session.CreateUpdateSearcher().map_err(|e| e.to_string())?;
+            searcher.SetOnline(VARIANT_BOOL(-1)).map_err(|e| e.to_string())?;
+            if use_mu {
+                // Microsoft Update 的服务 ID；WSUS 组策略下无效
+                let _ = searcher.SetServerSelection(ssOthers);
+                let _ = searcher.SetServiceID(&windows::core::BSTR::from("7971f918-a847-4430-9279-4a52d1efe18d"));
+            }
+            let _ = tx.send(PatchMsg::Status("正在查询可用补丁（可能较慢）…".into()));
+            let result = searcher
+                .Search(&windows::core::BSTR::from("IsInstalled=0 and IsHidden=0 and Type='Software'"))
+                .map_err(|e| format!("查询补丁失败：{}", e))?;
+            let updates = result.Updates().map_err(|e| e.to_string())?;
+            let count = updates.Count().map_err(|e| e.to_string())?;
+            let mut list = Vec::new();
+            for i in 0..count {
+                let Ok(u) = updates.get_Item(i) else { continue };
+                let title = u.Title().map(|b| b.to_string()).unwrap_or_default();
+                let severity = u.MsrcSeverity().map(|b| b.to_string()).unwrap_or_default();
+                let kb = u
+                    .KBArticleIDs()
+                    .ok()
+                    .and_then(|c| c.get_Item(0).ok())
+                    .map(|b| format!("KB{}", b))
+                    .unwrap_or_default();
+                let downloaded = u.IsDownloaded().map(|v| v.0 != 0).unwrap_or(false);
+                list.push(PatchInfo { title, kb, severity, downloaded });
+            }
+            let n = list.len();
+            let _ = tx.send(PatchMsg::Updates(list));
+            if titles.is_empty() {
+                let _ = tx.send(PatchMsg::Done { summary: format!("查询完成：{} 个可用补丁。", n), reboot: false });
+                return Ok(());
+            }
+
+            let coll: IUpdateCollection =
+                CoCreateInstance(&UpdateCollection, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
+            let count = updates.Count().map_err(|e| e.to_string())?;
+            let mut picked = 0usize;
+            for i in 0..count {
+                let Ok(u) = updates.get_Item(i) else { continue };
+                let t = u.Title().map(|b| b.to_string()).unwrap_or_default();
+                if titles.contains(&t) {
+                    coll.Add(&u).map_err(|e| e.to_string())?;
+                    picked += 1;
+                }
+            }
+            if picked == 0 {
+                return Err("选中的补丁已不在可用列表里（可能已被安装或隐藏），请重新扫描。".into());
+            }
+            let _ = tx.send(PatchMsg::Status(format!("正在下载 {} 个补丁…", picked)));
+            let downloader = session.CreateUpdateDownloader().map_err(|e| e.to_string())?;
+            downloader.SetUpdates(&coll).map_err(|e| e.to_string())?;
+            let dr = downloader.Download().map_err(|e| format!("下载失败：{}", e))?;
+            let code = dr.ResultCode().map_err(|e| e.to_string())?;
+            if code != orcSucceeded {
+                return Err(format!("下载未成功：{:?}", code));
+            }
+            let _ = tx.send(PatchMsg::Status("正在安装补丁…（可能需要数分钟）".into()));
+            let installer = session.CreateUpdateInstaller().map_err(|e| e.to_string())?;
+            installer.SetUpdates(&coll).map_err(|e| e.to_string())?;
+            let ir = installer.Install().map_err(|e| format!("安装失败：{}", e))?;
+            let code = ir.ResultCode().map_err(|e| e.to_string())?;
+            let reboot = ir.RebootRequired().map(|v| v.0 != 0).unwrap_or(false);
+            let _ = tx.send(PatchMsg::Done {
+                summary: format!("安装结束：{:?}（提交 {} 个补丁）", code, picked),
+                reboot,
+            });
+            Ok(())
+        }
+    };
+    if let Err(e) = inner() {
+        let _ = tx.send(PatchMsg::Error(e));
+    }
+    unsafe {
+        CoUninitialize();
+    }
+}
+
+/// 是否以管理员（高完整性）运行。
+#[cfg(windows)]
+fn is_admin() -> bool {
+    use std::process::Command;
+    match Command::new("whoami").args(["/groups"]).output() {
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            text.contains("S-1-16-12288") || text.contains("S-1-16-16384")
+        }
+        Err(_) => false,
+    }
+}
+
+/// 以管理员身份重新打开本程序（UAC）。
+#[cfg(windows)]
+fn restart_elevated() {
+    use std::process::Command;
+    let Ok(exe) = std::env::current_exe() else { return };
+    let script = format!(
+        "Start-Process -FilePath '{}' -Verb RunAs",
+        exe.display().to_string().replace('\'', "''")
+    );
+    let _ = Command::new("powershell").args(["-NoProfile", "-Command", &script]).spawn();
+}
+
+// ---------------------------------------------------------------- 病毒库（ClamAV）
+
+/// 一个病毒库文件的信息。
+#[derive(Clone)]
+struct ClamDb {
+    file: String,
+    version: String,
+    built: String,
+}
+
+/// 病毒库后台任务的回传消息。
+enum ClamMsg {
+    Status(String),
+    Output(String),
+    Done(String),
+    Error(String),
+}
+
+/// 病毒库页的状态。
+#[derive(Default)]
+struct ClamState {
+    rx: Option<std::sync::mpsc::Receiver<ClamMsg>>,
+    dbs: Vec<ClamDb>,
+    status: String,
+    output: String,
+    busy: bool,
+    import_path: String,
+}
+
+/// 读文件开头最多 n 字节。
+fn read_head(p: &Path, n: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(p).ok()?;
+    let mut buf = vec![0u8; n];
+    let read = f.read(&mut buf).ok()?;
+    buf.truncate(read);
+    Some(buf)
+}
+
+/// 解析 ClamAV 病毒库 512 字节头部的第一行：
+/// `ClamAV-VDB:<构建时间字符串>:<版本号>:<特征数>:…`
+fn parse_clam_header(name: &str, head: &[u8]) -> Option<ClamDb> {
+    let text = String::from_utf8_lossy(&head[..head.len().min(512)]);
+    let first = text.lines().next()?.trim_end_matches('\0');
+    let mut it = first.split(':');
+    if it.next()? != "ClamAV-VDB" {
+        return None;
+    }
+    let built = it.next()?.trim().to_string();
+    let version = it.next()?.trim().to_string();
+    Some(ClamDb { file: name.to_string(), version, built })
+}
+
+/// 读取数据库目录里 main/daily/bytecode 的版本与构建日期。
+fn clam_scan_db_dir(dir: &Path) -> Vec<ClamDb> {
+    let mut out = Vec::new();
+    for name in ["main.cvd", "main.cld", "daily.cvd", "daily.cld", "bytecode.cvd", "bytecode.cld"] {
+        let p = dir.join(name);
+        if let Some(head) = read_head(&p, 512) {
+            if let Some(db) = parse_clam_header(name, &head) {
+                out.push(db);
+            }
+        }
+    }
+    out
+}
+
+/// 生成 freshclam 配置：库目录、镜像、可选代理。
+fn freshclam_conf(db_dir: &Path, mirror: &str, proxy: &str) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("DatabaseDirectory {}\n", db_dir.display()));
+    let m = if mirror.trim().is_empty() { "database.clamav.net" } else { mirror.trim() };
+    s.push_str(&format!("DatabaseMirror {}\n", m));
+    s.push_str("Checks 1\n");
+    s.push_str("LogFileMaxSize 0\n");
+    s.push_str("NotifyClamd no\n");
+    if let Some((host, port)) = proxy.trim().split_once(':') {
+        if !host.is_empty() {
+            s.push_str(&format!("HTTPProxyServer {}\n", host));
+            if !port.is_empty() {
+                s.push_str(&format!("HTTPProxyPort {}\n", port));
+            }
+        }
+    }
+    s
+}
+
+/// 导入离线病毒库：校验头部、备份旧库、拷贝。
+fn clam_import(src: &Path, db_dir: &Path) -> Result<String, String> {
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("文件名无效")?
+        .to_string();
+    if !name.ends_with(".cvd") && !name.ends_with(".cld") {
+        return Err("只支持 .cvd / .cld 病毒库文件。".into());
+    }
+    let head = read_head(src, 512).ok_or("无法读取文件")?;
+    if parse_clam_header(&name, &head).is_none() {
+        return Err("不是有效的 ClamAV 病毒库（头部缺少 ClamAV-VDB 标识）。".into());
+    }
+    std::fs::create_dir_all(db_dir).map_err(|e| e.to_string())?;
+    let dst = db_dir.join(&name);
+    if dst.exists() {
+        let bak = db_dir.join(format!("{}.bak-{}", name, ts_id()));
+        std::fs::copy(&dst, &bak).map_err(|e| format!("备份旧库失败：{}", e))?;
+    }
+    std::fs::copy(src, &dst).map_err(|e| format!("导入失败：{}", e))?;
+    Ok(dst.display().to_string())
+}
+
+/// 后台运行 freshclam 并回传输出。
+fn freshclam_worker(exe: String, conf_path: PathBuf, tx: std::sync::mpsc::Sender<ClamMsg>) {
+    let _ = tx.send(ClamMsg::Status("正在运行 freshclam 更新病毒库…".into()));
+    match std::process::Command::new(&exe)
+        .arg("--config-file")
+        .arg(&conf_path)
+        .arg("--stdout")
+        .output()
+    {
+        Ok(o) => {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            let _ = tx.send(ClamMsg::Output(text));
+            if o.status.success() {
+                let _ = tx.send(ClamMsg::Done("病毒库更新完成。".into()));
+            } else {
+                let _ = tx.send(ClamMsg::Error(format!(
+                    "freshclam 退出码 {:?}",
+                    o.status.code()
+                )));
+            }
+        }
+        Err(e) => {
+            let _ = tx.send(ClamMsg::Error(format!("无法运行 freshclam（{}）：{}", exe, e)));
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1967,9 +2304,11 @@ enum Page {
     Waf,
     Cc,
     Firewall,
+    Scan,
+    VirusDb,
+    Updates,
     Logs,
     OpLogs,
-    Scan,
     Settings,
 }
 
@@ -2033,6 +2372,9 @@ struct App {
     ft_site_changes: std::collections::HashMap<String, usize>,
     /// 上次自动校验时间（epoch 秒）
     ft_last_check: i64,
+    // 病毒库 / 系统补丁
+    clam: ClamState,
+    wu: WuState,
     // 扫描页
     scan_path_input: String,
     scan_ext_input: String,
@@ -2107,6 +2449,8 @@ impl App {
             ft_open_root: None,
             ft_site_changes: std::collections::HashMap::new(),
             ft_last_check: now_secs(),
+            clam: ClamState::default(),
+            wu: WuState::default(),
             scan_path_input: default_scan_path(),
             scan_ext_input: "asp,aspx,php,jsp,asa,cer,cdx,ashx,asmx,shtml".into(),
             scan_info: String::new(),
@@ -2388,16 +2732,18 @@ impl App {
             .frame(Frame::NONE.fill(Color32::from_rgb(0x18, 0x1f, 0x29)))
             .show(ctx, |ui| {
                 ui.add_space(10.0);
-                let items: [(Page, &str); 10] = [
+                let items: [(Page, &str); 12] = [
                     (Page::Overview, "概览"),
                     (Page::Sites, "网站管理"),
                     (Page::Rules, "防护规则"),
                     (Page::Waf, "WAF 检测"),
                     (Page::Cc, "CC 防护"),
                     (Page::Firewall, "防火墙"),
+                    (Page::Scan, "木马扫描"),
+                    (Page::VirusDb, "病毒库"),
+                    (Page::Updates, "系统补丁"),
                     (Page::Logs, "拦截日志"),
                     (Page::OpLogs, "操作日志"),
-                    (Page::Scan, "木马扫描"),
                     (Page::Settings, "设置"),
                 ];
                 for (page, label) in items {
@@ -2415,14 +2761,6 @@ impl App {
                     }
                     ui.add_space(4.0);
                 }
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("本地模式\n不联网 · 不用云账号")
-                        .size(12.0)
-                        .color(Color32::from_rgb(0x71, 0x7d, 0x8f)),
-                );
             });
 
         // 内容
@@ -2438,9 +2776,11 @@ impl App {
                 Page::Waf => self.page_waf(ui),
                 Page::Cc => self.page_cc(ui),
                 Page::Firewall => self.page_firewall(ui),
+                Page::Scan => self.page_scan(ui),
+                Page::VirusDb => self.page_virusdb(ui),
+                Page::Updates => self.page_updates(ui),
                 Page::Logs => self.page_logs(ui),
                 Page::OpLogs => self.page_oplogs(ui),
-                Page::Scan => self.page_scan(ui),
                 Page::Settings => self.page_settings(ui),
             }
         });
@@ -2464,7 +2804,7 @@ impl App {
         ui.heading("概览");
         ui.add_space(6.0);
         ui.label(
-            "说明：本版是本地管理控制台 — 规则、日志、扫描都真实可用；原版的 IIS/Apache 服务器内实时拦截模块不在本版内，网站流量不会被本程序直接拦截。",
+            "说明：本版是本地管理控制台 — 规则、日志、扫描都真实可用；IIS/Apache 服务器内的实时拦截模块需要另行安装，网站流量不会被本程序直接拦截。",
         );
         ui.add_space(12.0);
         let enabled_rules = self.state.rules.iter().filter(|r| r.enabled).count();
@@ -3003,7 +3343,7 @@ impl App {
         ui.add_space(4.0);
         ui.label(
             "对一条 HTTP 请求套用内置攻击特征（SQL 注入、XSS、命令注入、路径穿越、一句话后门、上传可疑脚本、敏感文件访问等），\
-             命中的请求会按处置写入拦截日志。原版的实时拦截在 IIS/Apache 进程内完成，本版是本地检测引擎。",
+             命中的请求会按处置写入拦截日志。本页是本地检测引擎，实时拦截需要安装服务器模块。",
         );
         ui.add_space(10.0);
         // ---- 选定网站后自动检测该站点访问日志
@@ -3233,7 +3573,7 @@ impl App {
         ui.heading("CC 防护");
         ui.add_space(4.0);
         ui.label(
-            "按原版口径统计单 IP 在窗口内的请求数，超限即判定 CC 攻击：按「CC攻击防护」规则的动作拦截（临时封禁）或仅记录，并写入拦截日志。\
+            "按单 IP 在时间窗口内的请求数统计，超限即判定 CC 攻击：按「CC攻击防护」规则的动作拦截（临时封禁）或仅记录，并写入拦截日志。\
              请求来源：WAF 检测页提交的请求 + Web 服务器访问日志（IIS W3C / Apache combined / Nginx）的增量实时读取。",
         );
         ui.label(
@@ -3253,7 +3593,7 @@ impl App {
                 ui.add_space(4.0);
                 let mut changed = false;
                 ui.horizontal(|ui| {
-                    ui.label("统计窗口（分钟，原版 1-60）");
+                    ui.label("统计窗口（分钟，1-60）");
                     changed |= ui
                         .add(egui::DragValue::new(&mut self.state.settings.cc_window_minutes).range(1..=60))
                         .changed();
@@ -3268,7 +3608,7 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     changed |= ui
-                        .checkbox(&mut self.state.settings.cc_post_only, "只统计 POST 请求（原版口径）")
+                        .checkbox(&mut self.state.settings.cc_post_only, "只统计 POST 请求")
                         .changed();
                     changed |= ui
                         .checkbox(&mut self.state.settings.cc_sync_firewall, "自动封禁时同步到系统防火墙（需管理员）")
@@ -3669,6 +4009,356 @@ impl App {
         }
     }
 
+    // ---------------------------------------------------------- 病毒库 / 系统补丁
+
+    /// 处理病毒库后台任务的回传消息。
+    fn clam_poll(&mut self) {
+        let Some(rx) = &self.clam.rx else { return };
+        let msgs: Vec<ClamMsg> = rx.try_iter().collect();
+        let mut done = false;
+        for m in msgs {
+            match m {
+                ClamMsg::Status(s) => self.clam.status = s,
+                ClamMsg::Output(o) => self.clam.output.push_str(&o),
+                ClamMsg::Done(s) => {
+                    self.clam.status = s;
+                    done = true;
+                }
+                ClamMsg::Error(e) => {
+                    self.clam.status = format!("失败：{}", e);
+                    done = true;
+                }
+            }
+        }
+        if done {
+            self.clam.busy = false;
+            self.clam.rx = None;
+            self.clam.dbs = clam_scan_db_dir(Path::new(&self.state.settings.clamav_db_dir));
+            self.oplog("病毒库：freshclam 更新结束");
+        }
+    }
+
+    /// 启动 freshclam 更新病毒库。
+    fn start_freshclam(&mut self) {
+        if self.clam.busy {
+            return;
+        }
+        let exe = self.state.settings.freshclam_path.trim().to_string();
+        if exe.is_empty() {
+            self.flash("请先填写 freshclam 路径。");
+            return;
+        }
+        let conf_path = self.data_dir.join("freshclam.conf");
+        let conf = freshclam_conf(
+            Path::new(&self.state.settings.clamav_db_dir),
+            &self.state.settings.clamav_mirror,
+            &self.state.settings.clamav_proxy,
+        );
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        if let Err(e) = std::fs::write(&conf_path, conf) {
+            self.flash(&format!("写入 freshclam 配置失败：{}", e));
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.clam.rx = Some(rx);
+        self.clam.busy = true;
+        self.clam.output.clear();
+        self.clam.status = "正在启动 freshclam…".into();
+        std::thread::spawn(move || freshclam_worker(exe, conf_path, tx));
+    }
+
+    /// 处理补丁后台任务的回传消息。
+    fn wu_poll(&mut self) {
+        let Some(rx) = &self.wu.rx else { return };
+        let msgs: Vec<PatchMsg> = rx.try_iter().collect();
+        let mut done = false;
+        for m in msgs {
+            match m {
+                PatchMsg::Status(s) => self.wu.status = s,
+                PatchMsg::Updates(v) => {
+                    let n = v.len();
+                    self.wu.updates = v;
+                    self.wu.selected.clear();
+                    self.wu.status = format!("发现 {} 个可用补丁。", n);
+                }
+                PatchMsg::Done { summary, reboot } => {
+                    self.wu.status = summary;
+                    self.wu.reboot = reboot;
+                    done = true;
+                }
+                PatchMsg::Error(e) => {
+                    self.wu.status = format!("失败：{}", e);
+                    done = true;
+                }
+            }
+        }
+        if done {
+            self.wu.busy = false;
+            self.wu.rx = None;
+            self.oplog("系统补丁：后台任务结束");
+        }
+    }
+
+    #[cfg(windows)]
+    fn start_wu_scan(&mut self) {
+        if self.wu.busy {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.wu.rx = Some(rx);
+        self.wu.busy = true;
+        self.wu.status = "正在查询补丁…".into();
+        self.wu.updates.clear();
+        self.wu.selected.clear();
+        self.wu.reboot = false;
+        let use_mu = self.wu.use_mu;
+        std::thread::spawn(move || wu_worker(Vec::new(), use_mu, tx));
+    }
+
+    #[cfg(windows)]
+    fn start_wu_install(&mut self, titles: Vec<String>) {
+        if self.wu.busy || titles.is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.wu.rx = Some(rx);
+        self.wu.busy = true;
+        self.wu.status = "正在准备安装…".into();
+        let use_mu = self.wu.use_mu;
+        std::thread::spawn(move || wu_worker(titles, use_mu, tx));
+    }
+
+    fn page_virusdb(&mut self, ui: &mut Ui) {
+        ui.heading("病毒库");
+        ui.add_space(4.0);
+        ui.label(
+            "ClamAV 病毒库管理：查看 main/daily/bytecode 的版本与构建日期，用 freshclam 在线更新，或导入离线 .cvd/.cld。",
+        );
+        ui.add_space(10.0);
+        Frame::NONE
+            .fill(Color32::from_rgb(0x1c, 0x24, 0x30))
+            .corner_radius(8.0)
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.label(RichText::new("ClamAV 配置").strong());
+                ui.add_space(4.0);
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("freshclam 路径");
+                    changed |= ui
+                        .add(egui::TextEdit::singleline(&mut self.state.settings.freshclam_path).desired_width(330.0))
+                        .changed();
+                    ui.label("病毒库目录");
+                    changed |= ui
+                        .add(egui::TextEdit::singleline(&mut self.state.settings.clamav_db_dir).desired_width(300.0))
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("更新镜像");
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.state.settings.clamav_mirror)
+                                .desired_width(240.0)
+                                .hint_text("database.clamav.net"),
+                        )
+                        .changed();
+                    ui.label("代理 host:port");
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.state.settings.clamav_proxy)
+                                .desired_width(160.0)
+                                .hint_text("127.0.0.1:7897"),
+                        )
+                        .changed();
+                });
+                if changed {
+                    self.save();
+                }
+            });
+        ui.add_space(8.0);
+        if self.clam.dbs.is_empty() && !self.clam.busy {
+            self.clam.dbs = clam_scan_db_dir(Path::new(&self.state.settings.clamav_db_dir));
+        }
+        ui.horizontal(|ui| {
+            if ui.button("刷新库状态").clicked() {
+                self.clam.dbs = clam_scan_db_dir(Path::new(&self.state.settings.clamav_db_dir));
+            }
+            let busy = self.clam.busy;
+            if ui.add_enabled(!busy, egui::Button::new("更新病毒库（freshclam）")).clicked() {
+                self.start_freshclam();
+            }
+            if busy {
+                ui.spinner();
+            }
+            if !self.clam.status.is_empty() {
+                ui.label(&self.clam.status);
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(RichText::new("当前病毒库").strong());
+        ScrollArea::vertical().id_salt("clam_dbs").max_height(150.0).show(ui, |ui| {
+            egui::Grid::new("clam_db_grid").striped(true).num_columns(3).show(ui, |ui| {
+                for h in ["文件", "版本", "构建日期"] {
+                    ui.label(RichText::new(h).strong());
+                }
+                ui.end_row();
+                if self.clam.dbs.is_empty() {
+                    ui.label("-");
+                    ui.label("-");
+                    ui.label("未找到病毒库（检查目录是否正确）。");
+                    ui.end_row();
+                }
+                for d in &self.clam.dbs {
+                    ui.label(&d.file);
+                    ui.label(&d.version);
+                    ui.label(&d.built);
+                    ui.end_row();
+                }
+            });
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label("导入离线病毒库");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.clam.import_path)
+                    .desired_width(400.0)
+                    .hint_text("main.cvd / daily.cvd …"),
+            );
+            if ui.button("浏览").clicked() {
+                if let Some(p) = pick_file() {
+                    self.clam.import_path = p;
+                }
+            }
+            if ui.button("导入").clicked() {
+                let src = self.clam.import_path.trim().to_string();
+                if src.is_empty() {
+                    self.flash("请先选择 .cvd/.cld 文件。");
+                } else {
+                    match clam_import(Path::new(&src), Path::new(&self.state.settings.clamav_db_dir)) {
+                        Ok(dst) => {
+                            self.flash(&format!("已导入：{}", dst));
+                            self.clam.status = format!("已导入 {}", dst);
+                            self.clam.dbs = clam_scan_db_dir(Path::new(&self.state.settings.clamav_db_dir));
+                            self.oplog(&format!("病毒库：导入 {}", src));
+                        }
+                        Err(e) => self.flash(&format!("导入失败：{}", e)),
+                    }
+                }
+            }
+        });
+        if !self.clam.output.is_empty() {
+            ui.add_space(8.0);
+            ui.label(RichText::new("freshclam 输出").strong());
+            ScrollArea::vertical().id_salt("clam_out").max_height(180.0).show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(&self.clam.output).monospace().size(12.0))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            });
+        }
+    }
+
+    fn page_updates(&mut self, ui: &mut Ui) {
+        ui.heading("系统补丁");
+        ui.add_space(4.0);
+        #[cfg(not(windows))]
+        {
+            ui.label("系统补丁功能仅支持 Windows（通过 Windows Update Agent 接口）。");
+        }
+        #[cfg(windows)]
+        {
+            ui.label(
+                "通过 Windows Update Agent 查询、下载并安装系统补丁。需要管理员权限；\
+                 组策略指向 WSUS 时只显示 WSUS 中的补丁，选择 Microsoft Update 也无效。",
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if is_admin() {
+                    ui.label(RichText::new("管理员权限：是").color(Color32::from_rgb(0x7f, 0xd8, 0xa5)));
+                } else {
+                    ui.label(
+                        RichText::new("管理员权限：否（安装补丁会失败）").color(Color32::from_rgb(0xe5, 0x6b, 0x5c)),
+                    );
+                    if ui.button("以管理员身份重启").clicked() {
+                        restart_elevated();
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.wu.use_mu, "使用 Microsoft Update（默认 Windows Update；WSUS 环境无效）");
+            });
+            ui.horizontal(|ui| {
+                let busy = self.wu.busy;
+                if ui.add_enabled(!busy, egui::Button::new("扫描补丁")).clicked() {
+                    self.start_wu_scan();
+                }
+                let has = !self.wu.updates.is_empty();
+                if ui.add_enabled(!busy && has, egui::Button::new("安装选中")).clicked() {
+                    let titles: Vec<String> = self
+                        .wu
+                        .selected
+                        .iter()
+                        .filter_map(|i| self.wu.updates.get(*i))
+                        .map(|u| u.title.clone())
+                        .collect();
+                    self.start_wu_install(titles);
+                }
+                if ui.add_enabled(!busy && has, egui::Button::new("安装全部")).clicked() {
+                    let titles: Vec<String> = self.wu.updates.iter().map(|u| u.title.clone()).collect();
+                    self.start_wu_install(titles);
+                }
+                if busy {
+                    ui.spinner();
+                }
+            });
+            if !self.wu.status.is_empty() {
+                ui.add_space(4.0);
+                ui.label(&self.wu.status);
+            }
+            if self.wu.reboot {
+                ui.label(
+                    RichText::new("补丁安装完成，系统需要重启后生效。请保存工作后自行重启。")
+                        .color(Color32::from_rgb(0xff, 0xd5, 0x4f)),
+                );
+            }
+            ui.add_space(8.0);
+            ScrollArea::vertical().id_salt("wu_list").max_height(380.0).show(ui, |ui| {
+                egui::Grid::new("wu_grid").striped(true).num_columns(4).show(ui, |ui| {
+                    for h in ["选择", "补丁", "级别", "状态"] {
+                        ui.label(RichText::new(h).strong());
+                    }
+                    ui.end_row();
+                    let updates = self.wu.updates.clone();
+                    if updates.is_empty() {
+                        ui.label("-");
+                        ui.label("尚未扫描，或没有可用补丁。");
+                        ui.label("-");
+                        ui.label("-");
+                        ui.end_row();
+                    }
+                    for (i, u) in updates.iter().enumerate() {
+                        let mut sel = self.wu.selected.contains(&i);
+                        if ui.checkbox(&mut sel, "").changed() {
+                            if sel {
+                                self.wu.selected.insert(i);
+                            } else {
+                                self.wu.selected.remove(&i);
+                            }
+                        }
+                        ui.label(if u.kb.is_empty() {
+                            u.title.clone()
+                        } else {
+                            format!("{}（{}）", u.title, u.kb)
+                        });
+                        ui.label(&u.severity);
+                        ui.label(if u.downloaded { "已下载" } else { "未下载" });
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+    }
+
     fn page_firewall(&mut self, ui: &mut Ui) {
         ui.heading("防火墙");
         ui.add_space(4.0);
@@ -3678,7 +4368,7 @@ impl App {
         );
         ui.label(
             RichText::new(
-                "说明：IIS 内的实时请求拦截由 IIS 模块完成（见下方模块状态）；网页漏洞的上传与回连，建议同时保留 WAF 检测、防篡改和本页的出站黑名单。",
+                "说明：IIS 内的实时请求拦截需要安装 IIS 模块（含驱动），后续版本会提供打包安装；网页漏洞的上传与回连，建议同时保留 WAF 检测、防篡改和本页的出站黑名单。",
             )
             .size(12.0)
             .color(Color32::from_rgb(0x9a, 0xa7, 0xb5)),
@@ -4434,20 +5124,20 @@ impl App {
         ui.add_space(8.0);
         let mut changed = false;
         if ui
-            .checkbox(&mut self.state.settings.close_to_hide, "关闭窗口时隐藏到托盘（对应原版 CloseToHide）")
+            .checkbox(&mut self.state.settings.close_to_hide, "关闭窗口时隐藏到托盘")
             .changed()
         {
             changed = true;
         }
         if ui
-            .checkbox(&mut self.state.settings.close_no_tip, "关闭时不再弹出提示（对应原版 CloseNoTipDlg）")
+            .checkbox(&mut self.state.settings.close_no_tip, "关闭时不再弹出提示")
             .changed()
         {
             changed = true;
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label("自动扫描档位（对应原版 AutoScan）");
+            ui.label("自动扫描档位");
             let labels = ["不自动扫描", "自动扫描但不清理", "自动扫描并清理危险文件"];
             egui::ComboBox::from_id_salt("autoscan")
                 .selected_text(labels[(self.state.settings.auto_scan as usize).min(2)])
@@ -4491,7 +5181,7 @@ impl App {
         ui.add_space(10.0);
         ui.label(RichText::new("CC 攻击防护参数").strong());
         ui.horizontal(|ui| {
-            ui.label("统计窗口（分钟，原版范围 1-60）");
+            ui.label("统计窗口（分钟，1-60）");
             changed |= ui
                 .add(egui::DragValue::new(&mut self.state.settings.cc_window_minutes).range(1..=60))
                 .changed();
@@ -4499,7 +5189,7 @@ impl App {
             changed |= ui
                 .add(egui::DragValue::new(&mut self.state.settings.cc_post_limit).range(1..=100000))
                 .changed();
-            ui.label("临时封禁时长（分钟，原版建议不超过 30）");
+            ui.label("临时封禁时长（分钟，建议不超过 30）");
             changed |= ui
                 .add(egui::DragValue::new(&mut self.state.settings.cc_freeze_minutes).range(1..=1440))
                 .changed();
@@ -4514,13 +5204,6 @@ impl App {
             self.save();
             self.flash("设置已保存到本机。");
         }
-
-        ui.add_space(20.0);
-        ui.heading("关于本版");
-        ui.add_space(6.0);
-        ui.label("三人行网站安全：网站安全狗(IIS/Apache版) 4.0 的本地重写版（Windows / Linux）。原版构成：Qt 界面 + IIS/Apache 侧过滤模块实时拦截 + 云账号登录。");
-        ui.label("本版保留：网站管理（自动识别 IIS 与 Apache 站点，含按站点的网页防篡改）、七类防护规则、WAF 请求检测（选定网站后自动检测访问日志）、CC 防护引擎、主机防火墙、拦截/操作日志、网页木马扫描、上述设置；Linux 无桌面时也可用命令行 --scan / --detect-sites。");
-        ui.label("本版没有：IIS/Apache 服务器内实时流量拦截（服务器模块常驻）、云端登录与更新、原厂皮肤与文案。");
     }
 }
 
@@ -4600,6 +5283,81 @@ fn pick_folder() -> Option<String> {
     }
 }
 
+/// 弹出系统文件选择对话框（Windows 原生；其他平台返回 None，可手动输入路径）。
+fn pick_file() -> Option<String> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct OPENFILENAMEA {
+            l_struct_size: u32,
+            hwnd_owner: isize,
+            h_instance: isize,
+            lpstr_filter: *const u8,
+            lpstr_custom_filter: *mut u8,
+            n_max_cust_filter: u32,
+            n_filter_index: u32,
+            lpstr_file: *mut u8,
+            n_max_file: u32,
+            lpstr_file_title: *mut u8,
+            n_max_file_title: u32,
+            lpstr_initial_dir: *const u8,
+            lpstr_title: *const u8,
+            flags: u32,
+            n_file_offset: u16,
+            n_file_extension: u16,
+            lpstr_def_ext: *const u8,
+            l_cust_data: isize,
+            lpfn_hook: isize,
+            lp_template_name: *const u8,
+            pv_reserved: *mut u8,
+            dw_reserved: u32,
+            flags_ex: u32,
+        }
+        #[link(name = "comdlg32")]
+        extern "system" {
+            fn GetOpenFileNameA(info: *mut OPENFILENAMEA) -> i32;
+        }
+        let mut buf = vec![0u8; 1024];
+        let filter = b"ClamAV database (*.cvd;*.cld)\0*.cvd;*.cld\0All files (*.*)\0*.*\0\0";
+        let title = b"Select a ClamAV database file\0";
+        let mut info = OPENFILENAMEA {
+            l_struct_size: std::mem::size_of::<OPENFILENAMEA>() as u32,
+            hwnd_owner: 0,
+            h_instance: 0,
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: buf.as_mut_ptr(),
+            n_max_file: buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: title.as_ptr(),
+            flags: 0x0008_1800, // OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: std::ptr::null(),
+            l_cust_data: 0,
+            lpfn_hook: 0,
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        let ok = unsafe { GetOpenFileNameA(&mut info) };
+        if ok == 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 // ---------------------------------------------------------------- 入口
 
 fn load_cjk_font(ctx: &Context) {
@@ -4641,7 +5399,7 @@ fn load_cjk_font(ctx: &Context) {
     }
 }
 
-const CLI_USAGE: &str = "用法:\n  safedog-local-console                      打开图形界面（Linux 需要桌面环境或 Xvfb）\n  safedog-local-console --scan <目录> [--exts asp,php,...]   只扫描不打开界面（Linux 服务器无桌面时用）\n  safedog-local-console --detect-sites       列出自动识别到的 IIS/Apache 站点\n环境变量: SAFEDOG_DATA_DIR=数据目录  SAFEDOG_APACHE_CONF=Apache 主配置文件路径";
+const CLI_USAGE: &str = "用法:\n  safedog-local-console                      打开图形界面（Linux 需要桌面环境或 Xvfb）\n  safedog-local-console --scan <目录> [--exts asp,php,...]   只扫描不打开界面（Linux 服务器无桌面时用）\n  safedog-local-console --detect-sites       列出自动识别到的 IIS/Apache 站点\n  safedog-local-console --wu-scan            只查询 Windows 补丁（需 Windows）\n  safedog-local-console --clam-status        显示 ClamAV 病毒库版本（需配置库目录）\n环境变量: SAFEDOG_DATA_DIR=数据目录  SAFEDOG_APACHE_CONF=Apache 主配置文件路径";
 
 fn run_cli_if_requested(args: &[String]) -> Option<eframe::Result> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -4656,6 +5414,47 @@ fn run_cli_if_requested(args: &[String]) -> Option<eframe::Result> {
             for s in &found {
                 println!("{}\t{}\t{}\t{}", s.kind, s.name, s.binding, s.physical_path);
             }
+        }
+        return Some(Ok(()));
+    }
+    if args.iter().any(|a| a == "--wu-scan") {
+        #[cfg(windows)]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            wu_worker(Vec::new(), false, tx);
+            for m in rx {
+                match m {
+                    PatchMsg::Status(s) => println!("{}", s),
+                    PatchMsg::Updates(v) => {
+                        for u in v {
+                            println!("{}\t{}\t{}", u.kb, u.severity, u.title);
+                        }
+                    }
+                    PatchMsg::Done { summary, reboot } => {
+                        println!("{} 重启={}", summary, reboot);
+                        break;
+                    }
+                    PatchMsg::Error(e) => {
+                        println!("错误：{}", e);
+                        break;
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        println!("系统补丁仅支持 Windows。");
+        return Some(Ok(()));
+    }
+    if args.iter().any(|a| a == "--clam-status") {
+        let data_dir = default_data_dir();
+        let state = State::load(&data_dir);
+        let dbs = clam_scan_db_dir(Path::new(&state.settings.clamav_db_dir));
+        println!("病毒库目录：{}", state.settings.clamav_db_dir);
+        if dbs.is_empty() {
+            println!("(没有找到病毒库文件)");
+        }
+        for d in dbs {
+            println!("{}\t版本 {}\t{}", d.file, d.version, d.built);
         }
         return Some(Ok(()));
     }
@@ -4768,9 +5567,11 @@ fn main() -> eframe::Result {
                 Ok("waf") => app.page = Page::Waf,
                 Ok("cc") => app.page = Page::Cc,
                 Ok("firewall") => app.page = Page::Firewall,
+                Ok("scan") => app.page = Page::Scan,
+                Ok("virusdb") => app.page = Page::VirusDb,
+                Ok("updates") => app.page = Page::Updates,
                 Ok("logs") => app.page = Page::Logs,
                 Ok("oplogs") => app.page = Page::OpLogs,
-                Ok("scan") => app.page = Page::Scan,
                 Ok("settings") => app.page = Page::Settings,
                 _ => {}
             }
@@ -5084,6 +5885,59 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn clam_header_parsing_and_freshclam_conf() {
+        let mut head = b"ClamAV-VDB:20 Dec 2026 10-00 +0000:27100:123456:90:abc:def:159:builder".to_vec();
+        head.resize(512, 0);
+        let db = parse_clam_header("daily.cvd", &head).expect("valid header");
+        assert_eq!(db.file, "daily.cvd");
+        assert_eq!(db.version, "27100");
+        assert_eq!(db.built, "20 Dec 2026 10-00 +0000");
+        assert!(parse_clam_header("x.cvd", b"not a database").is_none());
+
+        let conf = freshclam_conf(Path::new("/var/lib/clamav"), "mirror.example", "127.0.0.1:7897");
+        assert!(conf.contains("DatabaseDirectory /var/lib/clamav"));
+        assert!(conf.contains("DatabaseMirror mirror.example"));
+        assert!(conf.contains("HTTPProxyServer 127.0.0.1"));
+        assert!(conf.contains("HTTPProxyPort 7897"));
+        // 留空时用官方镜像、不写代理
+        let conf2 = freshclam_conf(Path::new("d"), "", "");
+        assert!(conf2.contains("DatabaseMirror database.clamav.net"));
+        assert!(!conf2.contains("HTTPProxy"));
+    }
+
+    #[test]
+    fn clam_import_validates_header_and_backs_up() {
+        let base = std::env::temp_dir().join(format!("safedog_clam_test_{}", ts_id()));
+        let db_dir = base.join("db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let src = base.join("daily.cvd");
+        let mut content = b"ClamAV-VDB:20 Dec 2026 10-00 +0000:27100:1:90:md5:sig:159:builder".to_vec();
+        content.resize(600, 1);
+        std::fs::write(&src, &content).unwrap();
+        // 首次导入
+        let dst = clam_import(&src, &db_dir).unwrap();
+        assert!(Path::new(&dst).exists());
+        // 再次导入：旧库被备份
+        let dst2 = clam_import(&src, &db_dir).unwrap();
+        assert_eq!(dst, dst2);
+        let backups = std::fs::read_dir(&db_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak-"))
+            .count();
+        assert_eq!(backups, 1);
+        // 非病毒库文件被拒绝
+        let bad = base.join("bad.cvd");
+        std::fs::write(&bad, b"hello world").unwrap();
+        assert!(clam_import(&bad, &db_dir).is_err());
+        // 不支持的后缀被拒绝
+        let txt = base.join("x.txt");
+        std::fs::write(&txt, &content).unwrap();
+        assert!(clam_import(&txt, &db_dir).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 impl eframe::App for App {
@@ -5104,7 +5958,9 @@ impl eframe::App for App {
         self.cc_tick();
         self.ft_tick();
         self.waf_tick();
-        if self.state.settings.cc_log_enabled || self.waf_auto {
+        self.clam_poll();
+        self.wu_poll();
+        if self.state.settings.cc_log_enabled || self.waf_auto || self.clam.busy || self.wu.busy {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         self.ui_main(ctx);
