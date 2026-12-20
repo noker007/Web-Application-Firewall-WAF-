@@ -47,5 +47,4 @@ cd app
 ## 数据存哪
 
 Linux 默认存放在 `~/.local/share/safedog_data/`（或 `$XDG_DATA_HOME/safedog_data`），
-也可以用 `SAFEDOG_DATA_DIR` 指定目录。首次打开图形界面时设置一个本机密码即可，
-不需要联网登录。
+也可以用 `SAFEDOG_DATA_DIR` 指定目录。本地模式不需要联网登录，打开即可使用。

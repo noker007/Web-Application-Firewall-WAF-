@@ -115,6 +115,12 @@ struct Site {
     protected: bool,
     #[serde(default = "default_site_kind")]
     kind: String, // IIS / Apache / 手动
+    /// 网页防篡改开关（勾选后对该站点目录建立基线并定时校验）
+    #[serde(default)]
+    tamper_enabled: bool,
+    /// 该站点的访问日志路径（IIS: W3SVC<id>\*.log；Apache: CustomLog），自动检测用
+    #[serde(default)]
+    log_path: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -173,7 +179,6 @@ struct Settings {
     auto_scan: u8, // 0 不自动 / 1 扫描不清理 / 2 扫描并清理
     log_keep_days: u32,
     log_max_mb: u32,
-    cloud_plan: bool,
     /// CC 防护统计窗口（分钟），原版范围 1-60（字符串 0xc9b3ec）
     #[serde(default = "default_cc_window")]
     cc_window_minutes: u32,
@@ -195,6 +200,15 @@ struct Settings {
     /// CC 自动封禁时同步应用到系统防火墙（需管理员权限）
     #[serde(default)]
     cc_sync_firewall: bool,
+    /// 防篡改保护的文件后缀（逗号分隔）
+    #[serde(default = "default_ft_exts")]
+    ft_exts: String,
+    /// 防篡改自动校验间隔（分钟）
+    #[serde(default = "default_ft_interval")]
+    ft_check_minutes: u32,
+    /// 发现篡改时自动从备份恢复
+    #[serde(default)]
+    ft_auto_restore: bool,
 }
 
 fn default_cc_window() -> u32 {
@@ -209,6 +223,12 @@ fn default_cc_freeze() -> u32 {
 fn default_true() -> bool {
     true
 }
+fn default_ft_exts() -> String {
+    "html,htm,js,css,php,asp,aspx,jsp,inc".into()
+}
+fn default_ft_interval() -> u32 {
+    30
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -219,7 +239,6 @@ impl Default for Settings {
             auto_scan: 0,
             log_keep_days: 30,
             log_max_mb: 10,
-            cloud_plan: false,
             cc_window_minutes: default_cc_window(),
             cc_post_limit: default_cc_limit(),
             cc_freeze_minutes: default_cc_freeze(),
@@ -227,6 +246,9 @@ impl Default for Settings {
             cc_log_enabled: false,
             cc_log_sources: Vec::new(),
             cc_sync_firewall: false,
+            ft_exts: default_ft_exts(),
+            ft_check_minutes: default_ft_interval(),
+            ft_auto_restore: false,
         }
     }
 }
@@ -933,6 +955,17 @@ struct CcEvent {
     blocked: bool,
 }
 
+/// WAF 自动检测（访问日志）的一条命中记录。
+#[derive(Clone)]
+struct WafAutoHit {
+    time: String,
+    ip: String,
+    request: String,
+    rule: String,
+    risk: String,
+    action: String,
+}
+
 #[derive(Serialize, Deserialize)]
 struct State {
     sites: Vec<Site>,
@@ -967,6 +1000,8 @@ fn seed_sites() -> Vec<Site> {
                 enabled: true,
                 protected: true,
                 kind: "IIS".into(),
+                tamper_enabled: false,
+                log_path: String::new(),
             },
             Site {
                 id: 2,
@@ -976,6 +1011,8 @@ fn seed_sites() -> Vec<Site> {
                 enabled: false,
                 protected: false,
                 kind: "IIS".into(),
+                tamper_enabled: false,
+                log_path: String::new(),
             },
         ]
     }
@@ -995,6 +1032,8 @@ fn seed_sites() -> Vec<Site> {
                 enabled: true,
                 protected: true,
                 kind: "Apache".into(),
+                tamper_enabled: false,
+                log_path: String::new(),
             },
             Site {
                 id: 2,
@@ -1004,6 +1043,8 @@ fn seed_sites() -> Vec<Site> {
                 enabled: false,
                 protected: false,
                 kind: "Apache".into(),
+                tamper_enabled: false,
+                log_path: String::new(),
             },
         ]
     }
@@ -1472,6 +1513,21 @@ fn detect_iis_sites() -> Vec<Site> {
         Ok(t) => t,
         Err(_) => return Vec::new(),
     };
+    // IIS 日志目录：默认 %SystemDrive%\inetpub\logs\LogFiles，可被 <sites> 下的 <logFile directory="..."> 覆盖
+    let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let mut log_dir = format!(r"{}\inetpub\logs\LogFiles", system_drive);
+    if let Some(i) = text.find("<logFile ") {
+        let block = &text[i..];
+        if let Some(s) = block.find("directory=\"") {
+            let after = &block[s + "directory=\"".len()..];
+            if let Some(e) = after.find('"') {
+                let d = after[..e].replace("%SystemDrive%", &system_drive);
+                if !d.is_empty() {
+                    log_dir = d.trim_end_matches(['\\', '/']).to_string();
+                }
+            }
+        }
+    }
     let mut out = Vec::new();
     let mut rest = text.as_str();
     while let Some(i) = rest.find("<site ") {
@@ -1491,6 +1547,7 @@ fn detect_iis_sites() -> Vec<Site> {
         let name = get_attr("name");
         let bindings = get_attr("bindingInformation");
         let phys = get_attr("physicalPath");
+        let site_id = get_attr("id");
         if !name.is_empty() {
             out.push(Site {
                 id: ts_id() + out.len() as u64,
@@ -1500,6 +1557,12 @@ fn detect_iis_sites() -> Vec<Site> {
                 enabled: true,
                 protected: true,
                 kind: "IIS".into(),
+                tamper_enabled: false,
+                log_path: if site_id.is_empty() {
+                    String::new()
+                } else {
+                    format!(r"{}\W3SVC{}\*.log", log_dir, site_id)
+                },
             });
         }
         rest = &body[end..];
@@ -1656,6 +1719,7 @@ struct ApacheVHost {
     port: u16,
     server_name: String,
     docroot: String,
+    custom_log: String,
 }
 
 struct ApacheCtx {
@@ -1663,6 +1727,7 @@ struct ApacheCtx {
     default_docroot: String,
     default_name: String,
     default_ports: Vec<u16>,
+    default_log: String,
     sites: Vec<Site>,
     current: Option<ApacheVHost>,
 }
@@ -1739,6 +1804,7 @@ fn parse_apache_conf_file(path: &Path, ctx: &mut ApacheCtx, visited: &mut HashSe
                 addr_spec: spec,
                 server_name: String::new(),
                 docroot: String::new(),
+                custom_log: String::new(),
             });
             continue;
         }
@@ -1760,6 +1826,12 @@ fn parse_apache_conf_file(path: &Path, ctx: &mut ApacheCtx, visited: &mut HashSe
                         enabled: true,
                         protected: true,
                         kind: "Apache".into(),
+                        tamper_enabled: false,
+                        log_path: if v.custom_log.is_empty() {
+                            ctx.default_log.clone()
+                        } else {
+                            v.custom_log.clone()
+                        },
                     });
                 }
             }
@@ -1809,6 +1881,24 @@ fn parse_apache_conf_file(path: &Path, ctx: &mut ApacheCtx, visited: &mut HashSe
                     parse_apache_conf_file(&f, ctx, visited, depth + 1);
                 }
             }
+            "customlog" | "transferlog" => {
+                let val = apache_value(rest);
+                if !val.is_empty() && !val.starts_with('|') {
+                    let resolved = if Path::new(&val).is_absolute() {
+                        val.clone()
+                    } else if let Some(sr) = &ctx.server_root {
+                        sr.join(&val).to_string_lossy().into_owned()
+                    } else {
+                        path.parent()
+                            .map(|d| d.join(&val).to_string_lossy().into_owned())
+                            .unwrap_or_else(|| val.clone())
+                    };
+                    match &mut ctx.current {
+                        Some(v) => v.custom_log = resolved,
+                        None => ctx.default_log = resolved,
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1821,6 +1911,7 @@ fn detect_apache_from(main_conf: &Path) -> Vec<Site> {
         default_docroot: String::new(),
         default_name: String::new(),
         default_ports: Vec::new(),
+        default_log: String::new(),
         sites: Vec::new(),
         current: None,
     };
@@ -1838,6 +1929,8 @@ fn detect_apache_from(main_conf: &Path) -> Vec<Site> {
             enabled: true,
             protected: true,
             kind: "Apache".into(),
+            tamper_enabled: false,
+            log_path: ctx.default_log.clone(),
         });
     }
     out
@@ -1873,7 +1966,6 @@ enum Page {
     Rules,
     Waf,
     Cc,
-    Tamper,
     Firewall,
     Logs,
     OpLogs,
@@ -1909,6 +2001,13 @@ struct App {
     waf_ip: String,
     waf_result: String,
     waf_verdict: u8, // 0 未检测 / 1 拦截 / 2 放行(仅记录)
+    // WAF 自动检测（选定网站后读其访问日志）
+    waf_site: Option<u64>,
+    waf_log_path: String,
+    waf_auto: bool,
+    waf_tail: LogTail,
+    waf_last_tick: i64,
+    waf_auto_results: Vec<WafAutoHit>,
     // CC 防护页
     cc: CcEngine,
     cc_tail: LogTail,
@@ -1925,11 +2024,15 @@ struct App {
     fw_output: String,
     fw_conns: Vec<NetConn>,
     iis_status: String,
-    // 网页防篡改页
-    ft_path_input: String,
+    // 网页防篡改（已并入网站管理）
     ft_info: String,
-    ft_exts_input: String,
     ft_diffs: Vec<FtDiff>,
+    /// 正在查看变化详情的站点根目录
+    ft_open_root: Option<String>,
+    /// 各站点根目录最近一次校验发现的变化数
+    ft_site_changes: std::collections::HashMap<String, usize>,
+    /// 上次自动校验时间（epoch 秒）
+    ft_last_check: i64,
     // 扫描页
     scan_path_input: String,
     scan_ext_input: String,
@@ -1945,7 +2048,16 @@ struct App {
 }
 
 impl App {
-    fn new(state: State, data_dir: PathBuf, screenshot: Option<String>) -> Self {
+    fn new(mut state: State, data_dir: PathBuf, screenshot: Option<String>) -> Self {
+        // 旧版独立防篡改页留下的受保护目录：路径能对上站点的自动开启该站点防篡改
+        let roots = state.ft_roots.clone();
+        for root in roots {
+            for s in state.sites.iter_mut() {
+                if s.physical_path == root {
+                    s.tamper_enabled = true;
+                }
+            }
+        }
         Self {
             state,
             data_dir,
@@ -1970,6 +2082,12 @@ impl App {
             waf_ip: "127.0.0.1".into(),
             waf_result: String::new(),
             waf_verdict: 0,
+            waf_site: None,
+            waf_log_path: String::new(),
+            waf_auto: false,
+            waf_tail: LogTail::default(),
+            waf_last_tick: 0,
+            waf_auto_results: Vec::new(),
             cc: CcEngine::default(),
             cc_tail: LogTail::default(),
             cc_last_tick: 0,
@@ -1984,10 +2102,11 @@ impl App {
             fw_output: String::new(),
             fw_conns: Vec::new(),
             iis_status: String::new(),
-            ft_path_input: String::new(),
             ft_info: String::new(),
-            ft_exts_input: "html,htm,js,css,php,asp,aspx,jsp,inc".into(),
             ft_diffs: Vec::new(),
+            ft_open_root: None,
+            ft_site_changes: std::collections::HashMap::new(),
+            ft_last_check: now_secs(),
             scan_path_input: default_scan_path(),
             scan_ext_input: "asp,aspx,php,jsp,asa,cer,cdx,ashx,asmx,shtml".into(),
             scan_info: String::new(),
@@ -2269,13 +2388,12 @@ impl App {
             .frame(Frame::NONE.fill(Color32::from_rgb(0x18, 0x1f, 0x29)))
             .show(ctx, |ui| {
                 ui.add_space(10.0);
-                let items: [(Page, &str); 11] = [
+                let items: [(Page, &str); 10] = [
                     (Page::Overview, "概览"),
                     (Page::Sites, "网站管理"),
                     (Page::Rules, "防护规则"),
                     (Page::Waf, "WAF 检测"),
                     (Page::Cc, "CC 防护"),
-                    (Page::Tamper, "网页防篡改"),
                     (Page::Firewall, "防火墙"),
                     (Page::Logs, "拦截日志"),
                     (Page::OpLogs, "操作日志"),
@@ -2319,7 +2437,6 @@ impl App {
                 Page::Rules => self.page_rules(ui),
                 Page::Waf => self.page_waf(ui),
                 Page::Cc => self.page_cc(ui),
-                Page::Tamper => self.page_tamper(ui),
                 Page::Firewall => self.page_firewall(ui),
                 Page::Logs => self.page_logs(ui),
                 Page::OpLogs => self.page_oplogs(ui),
@@ -2448,6 +2565,8 @@ impl App {
                                 enabled: true,
                                 protected: false,
                                 kind: default_site_kind(),
+                                tamper_enabled: false,
+                                log_path: String::new(),
                             });
                             self.s_name.clear();
                             self.s_binding.clear();
@@ -2464,15 +2583,17 @@ impl App {
         ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("sites")
                 .striped(true)
-                .num_columns(8)
+                .num_columns(9)
                 .show(ui, |ui| {
-                    for h in ["状态", "类型", "站点名", "绑定", "物理路径", "已启用", "防护开关", "操作"] {
+                    for h in ["状态", "类型", "站点名", "绑定", "物理路径", "已启用", "防护开关", "防篡改", "操作"] {
                         ui.label(RichText::new(h).strong());
                     }
                     ui.end_row();
                     let mut del_id: Option<u64> = None;
                     let mut toggle_en: Option<u64> = None;
                     let mut toggle_pr: Option<u64> = None;
+                    let mut toggle_ft: Option<u64> = None;
+                    let mut open_ft: Option<String> = None;
                     let ids: Vec<u64> = self.state.sites.iter().map(|s| s.id).collect();
                     for id in ids {
                         let s = self.state.sites.iter().find(|x| x.id == id).unwrap().clone();
@@ -2489,9 +2610,21 @@ impl App {
                         if ui.checkbox(&mut pr, "").changed() {
                             toggle_pr = Some(id);
                         }
-                        if ui.button("删除").clicked() {
-                            del_id = Some(id);
+                        let mut ft = s.tamper_enabled;
+                        if ui.checkbox(&mut ft, "").changed() {
+                            toggle_ft = Some(id);
                         }
+                        ui.horizontal(|ui| {
+                            if s.tamper_enabled {
+                                let n = self.ft_site_changes.get(&s.physical_path).copied().unwrap_or(0);
+                                if ui.button(format!("详情({})", n)).clicked() {
+                                    open_ft = Some(s.physical_path.clone());
+                                }
+                            }
+                            if ui.button("删除").clicked() {
+                                del_id = Some(id);
+                            }
+                        });
                         ui.end_row();
                     }
                     if let Some(id) = toggle_en {
@@ -2508,6 +2641,41 @@ impl App {
                         self.oplog("修改网站防护开关");
                         self.save();
                     }
+                    if let Some(id) = toggle_ft {
+                        let site = self.state.sites.iter().find(|x| x.id == id).cloned();
+                        if let Some(s) = site {
+                            if !s.tamper_enabled {
+                                let root = s.physical_path.clone();
+                                if root.is_empty() || !Path::new(&root).is_dir() {
+                                    self.flash("站点物理路径不存在，无法开启防篡改。");
+                                } else {
+                                    let info = self.ft_baseline_site(&root);
+                                    if let Some(x) = self.state.sites.iter_mut().find(|x| x.id == id) {
+                                        x.tamper_enabled = true;
+                                    }
+                                    let (d, _) = self.ft_check_root(&root);
+                                    self.ft_site_changes.insert(root.clone(), d.len());
+                                    self.ft_info = info;
+                                    self.ft_open_root = Some(root);
+                                    self.ft_diffs = d;
+                                    self.oplog("网页防篡改：开启站点防篡改");
+                                    self.save();
+                                }
+                            } else {
+                                if let Some(x) = self.state.sites.iter_mut().find(|x| x.id == id) {
+                                    x.tamper_enabled = false;
+                                }
+                                self.oplog("网页防篡改：关闭站点防篡改");
+                                self.save();
+                            }
+                        }
+                    }
+                    if let Some(root) = open_ft {
+                        let (d, _) = self.ft_check_root(&root);
+                        self.ft_site_changes.insert(root.clone(), d.len());
+                        self.ft_diffs = d;
+                        self.ft_open_root = Some(root);
+                    }
                     if let Some(id) = del_id {
                         self.state.sites.retain(|x| x.id != id);
                         self.oplog("删除网站");
@@ -2516,6 +2684,115 @@ impl App {
                     }
                 });
         });
+
+        // ---- 防篡改详情（选中站点）
+        if let Some(root) = self.ft_open_root.clone() {
+            ui.add_space(8.0);
+            ui.separator();
+            let mut do_check = false;
+            let mut do_restore_all = false;
+            let mut do_close = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("防篡改详情：{}", root)).strong());
+                if ui.button("立即校验").clicked() {
+                    do_check = true;
+                }
+                if ui.button("全部恢复").clicked() {
+                    do_restore_all = true;
+                }
+                if ui.button("关闭").clicked() {
+                    do_close = true;
+                }
+            });
+            if do_check {
+                let (d, checked) = self.ft_check_root(&root);
+                self.ft_site_changes.insert(root.clone(), d.len());
+                self.ft_info = format!("校验完成：检查 {} 个文件，发现 {} 处变化。", checked, d.len());
+                self.ft_diffs = d;
+            }
+            if do_restore_all {
+                let rels: Vec<String> = self
+                    .ft_diffs
+                    .iter()
+                    .filter(|d| d.kind != "新增")
+                    .map(|d| d.rel.clone())
+                    .collect();
+                for rel in rels {
+                    self.ft_restore(&rel);
+                }
+            }
+            if do_close {
+                self.ft_open_root = None;
+                self.ft_diffs.clear();
+            }
+            if !self.ft_info.is_empty() {
+                ui.label(RichText::new(&self.ft_info).color(Color32::from_rgb(0x7f, 0xd8, 0xa5)));
+            }
+            ScrollArea::vertical()
+                .id_salt("ft_diff_scroll")
+                .max_height(200.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("ft_diffs").striped(true).num_columns(4).show(ui, |ui| {
+                        for h in ["变化", "文件", "说明", "操作"] {
+                            ui.label(RichText::new(h).strong());
+                        }
+                        ui.end_row();
+                        let diffs = self.ft_diffs.clone();
+                        if diffs.is_empty() {
+                            ui.label("-");
+                            ui.label("没有变化，或尚未校验。");
+                            ui.label("-");
+                            ui.label("-");
+                            ui.end_row();
+                        }
+                        let mut restore: Option<String> = None;
+                        for d in &diffs {
+                            ui.label(&d.kind);
+                            ui.label(&d.rel);
+                            ui.label(&d.detail);
+                            if d.kind != "新增" {
+                                if ui.button("恢复").clicked() {
+                                    restore = Some(d.rel.clone());
+                                }
+                            } else {
+                                ui.label("-");
+                            }
+                            ui.end_row();
+                        }
+                        if let Some(rel) = restore {
+                            self.ft_restore(&rel);
+                        }
+                    });
+                });
+        }
+
+        // ---- 旧版遗留：没有绑定到任何站点的受保护目录
+        let unbound: Vec<String> = self
+            .state
+            .ft_roots
+            .iter()
+            .filter(|r| !self.state.sites.iter().any(|s| &s.physical_path == *r))
+            .cloned()
+            .collect();
+        if !unbound.is_empty() {
+            ui.add_space(8.0);
+            ui.label(RichText::new("未绑定到站点的防篡改目录（旧版遗留）").strong());
+            let mut remove: Option<String> = None;
+            for r in &unbound {
+                ui.horizontal(|ui| {
+                    ui.label(r);
+                    if ui.small_button("移除").clicked() {
+                        remove = Some(r.clone());
+                    }
+                });
+            }
+            if let Some(r) = remove {
+                self.state.ft_roots.retain(|x| x != &r);
+                self.state.ft_records.retain(|x| !x.rel.starts_with(&format!("{}\u{1}", r)));
+                self.oplog(&format!("网页防篡改：移除目录 {}", r));
+                self.save();
+            }
+        }
     }
 
     fn reset_rule_form(&mut self) {
@@ -2729,6 +3006,56 @@ impl App {
              命中的请求会按处置写入拦截日志。原版的实时拦截在 IIS/Apache 进程内完成，本版是本地检测引擎。",
         );
         ui.add_space(10.0);
+        // ---- 选定网站后自动检测该站点访问日志
+        ui.horizontal(|ui| {
+            ui.label("防护网站");
+            let sites = self.state.sites.clone();
+            let cur = self
+                .waf_site
+                .and_then(|id| sites.iter().find(|s| s.id == id))
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "（未选择）".to_string());
+            egui::ComboBox::from_id_salt("waf_site")
+                .selected_text(cur)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(self.waf_site.is_none(), "（未选择）").clicked() {
+                        self.waf_site = None;
+                    }
+                    for s in &sites {
+                        if ui
+                            .selectable_label(self.waf_site == Some(s.id), format!("{}  {}", s.name, s.binding))
+                            .clicked()
+                        {
+                            self.waf_site = Some(s.id);
+                            self.waf_log_path = s.log_path.clone();
+                            let host = s.binding.split(':').next().unwrap_or("").to_string();
+                            if !host.is_empty() && host != "*" {
+                                self.waf_url = format!("http://{}/", host);
+                            }
+                        }
+                    }
+                });
+            ui.add_space(8.0);
+            ui.checkbox(&mut self.waf_auto, "自动检测新请求");
+        });
+        ui.horizontal(|ui| {
+            ui.label("访问日志");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.waf_log_path)
+                    .desired_width(430.0)
+                    .hint_text("站点访问日志路径（IIS W3C / Apache），可含 * 通配"),
+            );
+            if self.waf_site.is_some() && self.waf_log_path.trim().is_empty() {
+                ui.label(
+                    RichText::new("该站点未识别到日志路径，请手动填写")
+                        .size(12.0)
+                        .color(Color32::from_rgb(0xff, 0xd5, 0x4f)),
+                );
+            }
+        });
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label("方法");
             egui::ComboBox::from_id_salt("waf_method")
@@ -2840,11 +3167,52 @@ impl App {
                     );
                 });
         }
+
+        // ---- 自动检测记录（访问日志）
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("自动检测记录").strong());
+            ui.label(
+                RichText::new(format!("共 {} 条命中（来自访问日志）", self.waf_auto_results.len()))
+                    .size(12.0)
+                    .color(Color32::from_rgb(0x9a, 0xa7, 0xb5)),
+            );
+            if ui.button("清空自动记录").clicked() {
+                self.waf_auto_results.clear();
+            }
+        });
+        ScrollArea::vertical().id_salt("waf_auto").max_height(180.0).show(ui, |ui| {
+            egui::Grid::new("waf_auto_grid").striped(true).num_columns(6).show(ui, |ui| {
+                for h in ["时间", "来源IP", "请求", "命中规则", "风险", "处置"] {
+                    ui.label(RichText::new(h).strong());
+                }
+                ui.end_row();
+                if self.waf_auto_results.is_empty() {
+                    for _ in 0..5 {
+                        ui.label("-");
+                    }
+                    ui.label("暂无记录：选定网站并勾选自动检测后，新请求会实时出现在这里。");
+                    ui.end_row();
+                }
+                for h in self.waf_auto_results.iter().rev() {
+                    ui.label(&h.time);
+                    ui.label(&h.ip);
+                    ui.label(&h.request);
+                    ui.label(&h.rule);
+                    ui.label(&h.risk);
+                    ui.label(&h.action);
+                    ui.end_row();
+                }
+            });
+        });
+
         ui.add_space(14.0);
         ui.separator();
         ui.add_space(6.0);
         ui.label(RichText::new("内置攻击特征库").strong());
-        ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+        ScrollArea::vertical().id_salt("waf_sigs_scroll").max_height(260.0).show(ui, |ui| {
             egui::Grid::new("waf_sigs").striped(true).num_columns(4).show(ui, |ui| {
                 for h in ["类别", "规则", "攻击类型", "风险"] {
                     ui.label(RichText::new(h).strong());
@@ -3147,154 +3515,119 @@ impl App {
         });
     }
 
-    fn page_tamper(&mut self, ui: &mut Ui) {
-        ui.heading("网页防篡改");
-        ui.add_space(4.0);
-        ui.label(
-            "对网站目录建立基线（文件指纹 + 原始内容备份），之后校验可发现被修改、删除或新增的文件，并可从备份恢复。",
-        );
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label("受保护目录");
-            ui.add(egui::TextEdit::singleline(&mut self.ft_path_input).desired_width(380.0).hint_text(r"C:\inetpub\wwwroot"));
-            ui.label("文件后缀");
-            ui.add(egui::TextEdit::singleline(&mut self.ft_exts_input).desired_width(200.0));
-        });
-        ui.horizontal(|ui| {
-            if ui.button("添加目录并建立基线").clicked() {
-                let root = self.ft_path_input.trim().to_string();
-                let root_path = Path::new(&root);
-                if root.is_empty() || !root_path.is_dir() {
-                    self.ft_info = "目录不存在，请填写真实存在的文件夹。".into();
-                } else {
-                    let exts: HashSet<String> = self
-                        .ft_exts_input
-                        .split(',')
-                        .map(|s| s.trim().trim_start_matches('.').to_lowercase())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let files = ft_walk(root_path, &exts, 50000);
-                    let t = now_str();
-                    let mut backed = 0usize;
-                    for (rel, path) in &files {
-                        if let Some((hash, size, mtime)) = file_fingerprint(path) {
-                            let dst = ft_backup_path(&self.data_dir, &root, rel);
-                            if let Some(parent) = dst.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            if std::fs::copy(path, &dst).is_ok() {
-                                backed += 1;
-                            }
-                            let rec = FtRecord {
-                                rel: format!("{}\u{1}{}", root, rel),
-                                hash,
-                                size,
-                                mtime,
-                                added: t.clone(),
-                            };
-                            if !self.state.ft_records.iter().any(|r| r.rel == rec.rel) {
-                                self.state.ft_records.push(rec);
-                            }
-                        }
-                    }
-                    if !self.state.ft_roots.contains(&root) {
-                        self.state.ft_roots.push(root.clone());
-                    }
-                    self.ft_info = format!(
-                        "已为 {} 建立基线：{} 个文件（已备份 {} 个）。",
-                        root,
-                        files.len(),
-                        backed
-                    );
-                    self.oplog(&format!("网页防篡改：建立基线 {}", root));
-                    self.save();
-                }
-            }
-            if ui.button("校验全部").clicked() {
-                if self.state.ft_roots.is_empty() {
-                    self.ft_info = "还没有受保护目录，请先添加目录并建立基线。".into();
-                } else {
-                    let (diffs, checked) = self.ft_check();
-                    self.ft_info = format!(
-                        "校验完成：检查 {} 个文件，发现 {} 处变化（已修改/删除/新增各列在下表）。",
-                        checked,
-                        diffs.len()
-                    );
-                    self.ft_diffs = diffs;
-                    self.oplog(&format!("网页防篡改：校验，发现 {} 处变化", self.ft_diffs.len()));
-                    self.flash(&self.ft_info.clone());
-                }
-            }
-        });
-        if !self.ft_info.is_empty() {
-            ui.add_space(6.0);
-            ui.label(RichText::new(&self.ft_info).color(Color32::from_rgb(0x7f, 0xd8, 0xa5)));
-        }
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("受保护目录").strong());
-            ui.label(format!("（基线 {} 个文件）", self.state.ft_records.len()));
-        });
-        ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-            let roots = self.state.ft_roots.clone();
-            let mut remove: Option<String> = None;
-            for r in &roots {
-                ui.horizontal(|ui| {
-                    ui.label(r);
-                    if ui.button("移除").clicked() {
-                        remove = Some(r.clone());
-                    }
-                });
-            }
-            if let Some(r) = remove {
-                self.state.ft_roots.retain(|x| x != &r);
-                self.state.ft_records.retain(|x| !x.rel.starts_with(&format!("{}\u{1}", r)));
-                self.oplog(&format!("网页防篡改：移除目录 {}", r));
-                self.save();
-            }
-        });
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.label(RichText::new("校验结果").strong());
-        ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-            egui::Grid::new("ft_diffs").striped(true).num_columns(4).show(ui, |ui| {
-                for h in ["变化", "文件", "说明", "操作"] {
-                    ui.label(RichText::new(h).strong());
-                }
-                ui.end_row();
-                let diffs = self.ft_diffs.clone();
-                if diffs.is_empty() {
-                    ui.label("-");
-                    ui.label("尚未校验，或没有变化。");
-                    ui.label("-");
-                    ui.label("-");
-                    ui.end_row();
-                }
-                let mut restore: Option<String> = None;
-                for d in &diffs {
-                    ui.label(&d.kind);
-                    ui.label(&d.rel);
-                    ui.label(&d.detail);
-                    if d.kind != "新增" {
-                        if ui.button("恢复").clicked() {
-                            restore = Some(d.rel.clone());
-                        }
-                    } else {
-                        ui.label("-");
-                    }
-                    ui.end_row();
-                }
-                if let Some(rel) = restore {
-                    self.ft_restore(&rel);
-                }
-            });
-        });
+    /// 防篡改保护的后缀集合（来自设置）。
+    fn ft_ext_set(&self) -> HashSet<String> {
+        self.state
+            .settings
+            .ft_exts
+            .split(',')
+            .map(|s| s.trim().trim_start_matches('.').to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
     }
 
-    /// 重算每个基线文件的指纹，返回变化列表与检查数。
-    fn ft_check(&self) -> (Vec<FtDiff>, usize) {
-        ft_diff(&self.state.ft_records, &self.state.ft_roots)
+    /// 为一个网站目录建立基线：记录指纹并把原始内容备份到数据目录。
+    fn ft_baseline_site(&mut self, root: &str) -> String {
+        let root_path = Path::new(root);
+        if !root_path.is_dir() {
+            return "目录不存在。".to_string();
+        }
+        let exts = self.ft_ext_set();
+        let files = ft_walk(root_path, &exts, 50000);
+        let t = now_str();
+        let mut backed = 0usize;
+        for (rel, path) in &files {
+            if let Some((hash, size, mtime)) = file_fingerprint(path) {
+                let dst = ft_backup_path(&self.data_dir, root, rel);
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::copy(path, &dst).is_ok() {
+                    backed += 1;
+                }
+                let rec = FtRecord {
+                    rel: format!("{}\u{1}{}", root, rel),
+                    hash,
+                    size,
+                    mtime,
+                    added: t.clone(),
+                };
+                if !self.state.ft_records.iter().any(|r| r.rel == rec.rel) {
+                    self.state.ft_records.push(rec);
+                }
+            }
+        }
+        if !self.state.ft_roots.iter().any(|r| r == root) {
+            self.state.ft_roots.push(root.to_string());
+        }
+        format!("已为 {} 建立基线：{} 个文件（已备份 {} 个）。", root, files.len(), backed)
+    }
+
+    /// 校验一个站点目录：只认该目录的基线记录，「新增」按保护后缀过滤。
+    fn ft_check_root(&self, root: &str) -> (Vec<FtDiff>, usize) {
+        let prefix = format!("{}\u{1}", root);
+        let records: Vec<FtRecord> = self
+            .state
+            .ft_records
+            .iter()
+            .filter(|r| r.rel.starts_with(&prefix))
+            .cloned()
+            .collect();
+        let (diffs, checked) = ft_diff(&records, &[root.to_string()]);
+        let exts = self.ft_ext_set();
+        let diffs = diffs
+            .into_iter()
+            .filter(|d| {
+                if d.kind != "新增" {
+                    return true;
+                }
+                let ext = Path::new(&d.rel)
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                exts.is_empty() || exts.contains(&ext)
+            })
+            .collect();
+        (diffs, checked)
+    }
+
+    /// 定时校验：每隔设置里的分钟数检查一次所有开启防篡改的站点。
+    fn ft_tick(&mut self) {
+        let now = now_secs();
+        let interval = self.state.settings.ft_check_minutes.max(1) as i64 * 60;
+        if now - self.ft_last_check < interval {
+            return;
+        }
+        self.ft_last_check = now;
+        let roots: Vec<String> = self
+            .state
+            .sites
+            .iter()
+            .filter(|s| s.tamper_enabled && !s.physical_path.is_empty())
+            .map(|s| s.physical_path.clone())
+            .collect();
+        let mut changed_total = 0usize;
+        for root in roots {
+            let (diffs, _) = self.ft_check_root(&root);
+            changed_total += diffs.len();
+            self.ft_site_changes.insert(root.clone(), diffs.len());
+            if !diffs.is_empty() {
+                if self.state.settings.ft_auto_restore {
+                    for d in &diffs {
+                        if d.kind != "新增" {
+                            self.ft_restore(&d.rel);
+                        }
+                    }
+                }
+                self.oplog(&format!("网页防篡改：{} 发现 {} 处变化", root, diffs.len()));
+            }
+            if self.ft_open_root.as_deref() == Some(root.as_str()) {
+                self.ft_diffs = diffs;
+            }
+        }
+        if changed_total > 0 {
+            self.flash(&format!("防篡改自动校验：共发现 {} 处变化。", changed_total));
+        }
     }
 
     /// 从备份恢复一个文件。
@@ -3303,7 +3636,12 @@ impl App {
             .state
             .ft_records
             .iter()
-            .find(|r| format!("{}/{}", r.rel.split('\u{1}').next().unwrap_or(""), r.rel.split('\u{1}').nth(1).unwrap_or("")) == rel_with_root)
+            .find(|r| {
+                let mut it = r.rel.split('\u{1}');
+                let root = it.next().unwrap_or("");
+                let rel = it.next().unwrap_or("");
+                format!("{}/{}", root, rel) == rel_with_root
+            })
             .cloned();
         let Some(rec) = rec else {
             self.flash("找不到该文件的基线记录（可能是新增文件，请人工处理）。");
@@ -3323,7 +3661,8 @@ impl App {
             Ok(_) => {
                 self.oplog(&format!("网页防篡改：恢复 {}", dst.display()));
                 self.flash(&format!("已从备份恢复：{}", dst.display()));
-                let (d, _) = self.ft_check();
+                let (d, _) = self.ft_check_root(root);
+                self.ft_site_changes.insert(root.to_string(), d.len());
                 self.ft_diffs = d;
             }
             Err(e) => self.flash(&format!("恢复失败：{}", e)),
@@ -3680,6 +4019,66 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// 每秒跑一次：读取选定网站访问日志的新请求，套 WAF 特征，命中写入日志。
+    fn waf_tick(&mut self) {
+        if !self.waf_auto || self.waf_log_path.trim().is_empty() {
+            return;
+        }
+        let now = now_secs();
+        if now == self.waf_last_tick {
+            return;
+        }
+        self.waf_last_tick = now;
+        let src = self.waf_log_path.trim().to_string();
+        let paths: Vec<PathBuf> = if src.contains('*') {
+            expand_glob_pattern(Path::new(&src))
+        } else {
+            vec![PathBuf::from(&src)]
+        };
+        let mut new_hits = 0usize;
+        for p in paths {
+            if !p.is_file() {
+                continue;
+            }
+            let key = p.to_string_lossy().into_owned();
+            for (ip, method, req_path) in self.waf_tail.read_hits(&key) {
+                let v = waf_inspect(&method, &req_path, "");
+                if v.hits.is_empty() {
+                    continue;
+                }
+                new_hits += 1;
+                let first = &v.hits[0];
+                self.state.logs.push(LogEntry {
+                    time: now_str(),
+                    ip: ip.clone(),
+                    url: format!("{} {}", method, req_path),
+                    attack_type: first.2.clone(),
+                    rule_name: first.1.clone(),
+                    action: v.action.clone(),
+                });
+                self.waf_auto_results.push(WafAutoHit {
+                    time: now_str(),
+                    ip,
+                    request: format!("{} {}", method, req_path),
+                    rule: first.1.clone(),
+                    risk: first.3.clone(),
+                    action: v.action.clone(),
+                });
+            }
+        }
+        if new_hits > 0 {
+            if self.waf_auto_results.len() > 200 {
+                let n = self.waf_auto_results.len() - 200;
+                self.waf_auto_results.drain(0..n);
+            }
+            if self.state.logs.len() > 10000 {
+                let n = self.state.logs.len() - 10000;
+                self.state.logs.drain(0..n);
+            }
+            self.save();
         }
     }
 
@@ -4071,9 +4470,20 @@ impl App {
                 .add(egui::DragValue::new(&mut self.state.settings.log_max_mb).range(1..=200))
                 .changed();
         });
-        ui.add_space(6.0);
+        ui.add_space(10.0);
+        ui.label(RichText::new("网页防篡改（在「网站管理」里按站点开启）").strong());
+        ui.horizontal(|ui| {
+            ui.label("保护的文件后缀");
+            changed |= ui
+                .add(egui::TextEdit::singleline(&mut self.state.settings.ft_exts).desired_width(320.0))
+                .changed();
+            ui.label("自动校验间隔（分钟）");
+            changed |= ui
+                .add(egui::DragValue::new(&mut self.state.settings.ft_check_minutes).range(1..=1440))
+                .changed();
+        });
         if ui
-            .checkbox(&mut self.state.settings.cloud_plan, "加入云安全计划（原版会上传可疑样本到云端）")
+            .checkbox(&mut self.state.settings.ft_auto_restore, "发现篡改时自动从备份恢复（谨慎开启）")
             .changed()
         {
             changed = true;
@@ -4099,11 +4509,6 @@ impl App {
                 .size(12.0)
                 .color(Color32::from_rgb(0x9a, 0xa7, 0xb5)),
         );
-        ui.label(
-            RichText::new("提示：本版为离线本地版，云端服务器已下线；勾选此项也不会真的联网上传，仅保留设置项。")
-                .size(12.0)
-                .color(Color32::from_rgb(0x9a, 0xa7, 0xb5)),
-        );
         if changed {
             self.oplog("修改系统设置");
             self.save();
@@ -4114,7 +4519,7 @@ impl App {
         ui.heading("关于本版");
         ui.add_space(6.0);
         ui.label("三人行网站安全：网站安全狗(IIS/Apache版) 4.0 的本地重写版（Windows / Linux）。原版构成：Qt 界面 + IIS/Apache 侧过滤模块实时拦截 + 云账号登录。");
-        ui.label("本版保留：网站管理（自动识别 IIS 与 Apache 站点）、七类防护规则、WAF 请求检测、CC 防护引擎、网页防篡改、主机防火墙、拦截/操作日志、网页木马扫描、上述设置；Linux 无桌面时也可用命令行 --scan / --detect-sites。");
+        ui.label("本版保留：网站管理（自动识别 IIS 与 Apache 站点，含按站点的网页防篡改）、七类防护规则、WAF 请求检测（选定网站后自动检测访问日志）、CC 防护引擎、主机防火墙、拦截/操作日志、网页木马扫描、上述设置；Linux 无桌面时也可用命令行 --scan / --detect-sites。");
         ui.label("本版没有：IIS/Apache 服务器内实时流量拦截（服务器模块常驻）、云端登录与更新、原厂皮肤与文案。");
     }
 }
@@ -4362,7 +4767,6 @@ fn main() -> eframe::Result {
                 Ok("rules") => app.page = Page::Rules,
                 Ok("waf") => app.page = Page::Waf,
                 Ok("cc") => app.page = Page::Cc,
-                Ok("tamper") => app.page = Page::Tamper,
                 Ok("firewall") => app.page = Page::Firewall,
                 Ok("logs") => app.page = Page::Logs,
                 Ok("oplogs") => app.page = Page::OpLogs,
@@ -4453,7 +4857,7 @@ mod tests {
         std::fs::create_dir_all(&conf_d).unwrap();
         std::fs::write(
             root.join("extra.conf"),
-            "<VirtualHost *:80>\n  ServerName example.com\n  DocumentRoot \"/var/www/example\"\n</VirtualHost>\n",
+            "<VirtualHost *:80>\n  ServerName example.com\n  DocumentRoot \"/var/www/example\"\n  CustomLog \"logs/access.log\" combined\n</VirtualHost>\n",
         )
         .unwrap();
         std::fs::write(
@@ -4477,6 +4881,9 @@ mod tests {
         let ex = sites.iter().find(|s| s.name == "example.com").expect("example.com vhost");
         assert_eq!(ex.binding, "example.com:80");
         assert_eq!(ex.physical_path, "/var/www/example");
+        // CustomLog 相对路径按 ServerRoot 解析（分隔符可能是 / 或 \，统一后比较）
+        let norm = |s: &str| s.replace('\\', "/");
+        assert_eq!(norm(&ex.log_path), norm(&root.join("logs").join("access.log").to_string_lossy()));
         let sec = sites.iter().find(|s| s.name == "secure.example.com").expect("secure vhost via glob include");
         assert_eq!(sec.binding, "secure.example.com:443");
         let def = sites.iter().find(|s| s.physical_path == "/var/www/html").expect("global DocumentRoot site");
@@ -4490,6 +4897,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.kind, "手动");
+        assert!(!s.tamper_enabled);
+        assert!(s.log_path.is_empty());
     }
 
     #[test]
@@ -4693,7 +5102,9 @@ impl eframe::App for App {
             }
         }
         self.cc_tick();
-        if self.state.settings.cc_log_enabled {
+        self.ft_tick();
+        self.waf_tick();
+        if self.state.settings.cc_log_enabled || self.waf_auto {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         self.ui_main(ctx);
