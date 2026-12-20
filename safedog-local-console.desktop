@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=网站安全狗本地控制台 (IIS/Apache)
+Name[en]=SafeDog Local Console (IIS/Apache)
+Comment=本地网站管理：站点识别、防护规则、木马扫描（Windows/Linux）
+Exec=safedog-local-console
+Icon=security-high
+Terminal=false
+Categories=Network;Security;Utility;
+Keywords=apache;iis;security;webshell;scan;
