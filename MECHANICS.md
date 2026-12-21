@@ -301,6 +301,22 @@ AutoScan=0             自动扫描档位
   每进程最多 256 MB。需要相应权限，读不到的区域跳过；结果不可隔离。
 - 命令行：`--scan-default [--exts ...]` 可在无界面环境执行同一逻辑。
 
+## 1.7.1 修复（数据可靠性与正确性）
+
+- **原子保存**：state.json 先写临时文件再 rename，崩溃不会写坏配置；
+  保存失败会在界面提示（以前静默忽略）。
+- **损坏文件保护**：state.json 解析失败时备份为 `state.json.corrupt-<时间>` 并提示，
+  不再静默回落默认值、下次保存覆盖原文件。
+- **数据目录固定**：Windows 改为 `%LOCALAPPDATA%\WebGuard\data`（不再随启动目录变化），
+  首次运行自动从旧的「当前目录\safedog_data」迁移；`SAFEDOG_DATA_DIR` 仍可覆盖。
+- **本地时间**：时间显示改用 chrono 的本地时区（以前是按 UTC 换算，中国区差 8 小时）。
+- **Unicode 文件对话框**：文件夹/文件选择改用 `SHBrowseForFolderW` /
+  `GetOpenFileNameW`，中文路径不再乱码。
+- **单实例**：GUI 模式用命名互斥量（Windows）/ lock 文件（Linux）防止两个窗口
+  互相覆盖 state.json；截图与命令行模式不受限制。
+- **封禁状态恢复**：启动时把持久化的 `fw_bans` 恢复进 CC 引擎，重启后封禁仍然
+  生效，过期记录会在第一次 tick 自动解封。
+
 ## 数值一览
 
 见 mechanics.json（同一份数值的机器可读版）。

@@ -52,26 +52,15 @@ fn ts_id() -> u64 {
         .unwrap_or(0)
 }
 
-/// epoch 秒 -> "YYYY-MM-DD HH:MM:SS"（按 UTC 计算的近似本地时间显示用）
+/// epoch 秒 -> 本地时间 "YYYY-MM-DD HH:MM:SS"
 fn fmt_time(secs: i64) -> String {
-    let days = secs.div_euclid(86400);
-    let tod = secs.rem_euclid(86400);
-    let (h, m, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
-    // civil from days (通用历法换算)
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if mo <= 2 { y + 1 } else { y };
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        y, mo, d, h, m, s
-    )
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_opt(secs, 0) {
+        chrono::LocalResult::Single(t) | chrono::LocalResult::Ambiguous(t, _) => {
+            t.format("%Y-%m-%d %H:%M:%S").to_string()
+        }
+        chrono::LocalResult::None => format!("{}", secs),
+    }
 }
 
 fn now_str() -> String {
@@ -1647,20 +1636,37 @@ impl Default for State {
 }
 
 impl State {
-    fn load(dir: &Path) -> Self {
+    /// 读取本机状态。返回 (状态, 启动提示)：json 损坏时会备份坏文件并提示，
+    /// 不会在下次保存时静默覆盖。
+    fn load(dir: &Path) -> (Self, Option<String>) {
         let path = dir.join("state.json");
         if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(s) = serde_json::from_str::<State>(&text) {
-                return s;
+            match serde_json::from_str::<State>(&text) {
+                Ok(s) => return (s, None),
+                Err(e) => {
+                    let bak = dir.join(format!("state.json.corrupt-{}", ts_id()));
+                    let _ = std::fs::copy(&path, &bak);
+                    return (
+                        State::default(),
+                        Some(format!(
+                            "配置文件 state.json 已损坏（{}），原文件已备份为 {}，当前使用默认配置。",
+                            e,
+                            bak.display()
+                        )),
+                    );
+                }
             }
         }
-        State::default()
+        (State::default(), None)
     }
-    fn save(&self, dir: &Path) {
-        let _ = std::fs::create_dir_all(dir);
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(dir.join("state.json"), text);
-        }
+
+    /// 原子保存：先写临时文件再 rename，避免写到一半崩溃导致配置损坏。
+    fn save(&self, dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建数据目录失败：{}", e))?;
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let tmp = dir.join("state.json.tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("写入临时文件失败：{}", e))?;
+        std::fs::rename(&tmp, dir.join("state.json")).map_err(|e| format!("替换配置文件失败：{}", e))
     }
 }
 
@@ -2763,7 +2769,7 @@ struct App {
 }
 
 impl App {
-    fn new(mut state: State, data_dir: PathBuf, screenshot: Option<String>) -> Self {
+    fn new(mut state: State, data_dir: PathBuf, screenshot: Option<String>, startup_note: Option<String>) -> Self {
         // 旧版独立防篡改页留下的受保护目录：路径能对上站点的自动开启该站点防篡改
         let roots = state.ft_roots.clone();
         for root in roots {
@@ -2773,7 +2779,9 @@ impl App {
                 }
             }
         }
-        Self {
+        // 持久化的封禁记录恢复到 CC 引擎（否则重启后封禁不再生效、记录永不过期）
+        let restored_bans: Vec<(String, i64)> = state.fw_bans.iter().map(|b| (b.ip.clone(), b.until)).collect();
+        let mut app = Self {
             state,
             data_dir,
             page: Page::Overview,
@@ -2834,17 +2842,23 @@ impl App {
             scan_path_input: default_scan_path(),
             scan_ext_input: "asp,aspx,php,jsp,asa,cer,cdx,ashx,asmx,shtml".into(),
             scan_info: String::new(),
-            msg: String::new(),
+            msg: startup_note.unwrap_or_default(),
             screenshot_path: screenshot,
             frames: 0,
             shot_sent: false,
             visuals_set: false,
             centered: false,
+        };
+        for (ip, until) in restored_bans {
+            app.cc.banned.insert(ip, until);
         }
+        app
     }
 
-    fn save(&self) {
-        self.state.save(&self.data_dir);
+    fn save(&mut self) {
+        if let Err(e) = self.state.save(&self.data_dir) {
+            self.msg = format!("保存失败：{}", e);
+        }
     }
 
     fn oplog(&mut self, action: &str) {
@@ -3022,8 +3036,25 @@ fn scan_hint() -> &'static str {
     }
 }
 
-/// 数据目录：可用环境变量 SAFEDOG_DATA_DIR 覆盖；Windows 沿用旧位置（当前目录/safedog_data），
-/// 其他系统优先 $XDG_DATA_HOME/safedog_data，其次 ~/.local/share/safedog_data。
+/// 递归复制目录（数据目录迁移用，尽力而为）。
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_all(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// 数据目录：可用环境变量 SAFEDOG_DATA_DIR 覆盖。
+/// Windows 固定在 %LOCALAPPDATA%\WebGuard\data（不再随启动目录变化），首次运行
+/// 会把旧的「当前目录\safedog_data」迁移过来；其他系统优先
+/// $XDG_DATA_HOME/safedog_data，其次 ~/.local/share/safedog_data。
 fn default_data_dir() -> PathBuf {
     if let Ok(d) = std::env::var("SAFEDOG_DATA_DIR") {
         if !d.trim().is_empty() {
@@ -3032,9 +3063,17 @@ fn default_data_dir() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        std::env::current_dir()
+        let base = std::env::var("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let new_dir = base.join("WebGuard").join("data");
+        let old_dir = std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
-            .join("safedog_data")
+            .join("safedog_data");
+        if !new_dir.exists() && old_dir.is_dir() {
+            let _ = copy_dir_all(&old_dir, &new_dir);
+        }
+        new_dir
     }
     #[cfg(not(windows))]
     {
@@ -5758,12 +5797,13 @@ impl App {
 fn pick_folder() -> Option<String> {
     #[cfg(windows)]
     {
+        // Unicode 版本，中文路径不乱码
         #[repr(C)]
-        struct BROWSEINFOA {
+        struct BrowseInfoW {
             hwnd_owner: isize,
             pidl_root: *const u8,
-            psz_display_name: *mut u8,
-            lpsz_title: *const u8,
+            psz_display_name: *mut u16,
+            lpsz_title: *const u16,
             ul_flags: u32,
             lpfn: usize,
             lparam: isize,
@@ -5771,16 +5811,16 @@ fn pick_folder() -> Option<String> {
         }
         #[link(name = "shell32")]
         extern "system" {
-            fn SHBrowseForFolderA(info: *mut BROWSEINFOA) -> *const u8;
-            fn SHGetPathFromIDListA(pidl: *const u8, out: *mut u8) -> i32;
+            fn SHBrowseForFolderW(info: *mut BrowseInfoW) -> *const u8;
+            fn SHGetPathFromIDListW(pidl: *const u8, out: *mut u16) -> i32;
         }
         #[link(name = "ole32")]
         extern "system" {
             fn CoTaskMemFree(p: *mut u8);
         }
-        let mut display = vec![0u8; 260];
-        let title = b"Select a folder to scan\0";
-        let mut info = BROWSEINFOA {
+        let mut display = vec![0u16; 260];
+        let title: Vec<u16> = "Select a folder to scan\0".encode_utf16().collect();
+        let mut info = BrowseInfoW {
             hwnd_owner: 0,
             pidl_root: std::ptr::null(),
             psz_display_name: display.as_mut_ptr(),
@@ -5790,19 +5830,18 @@ fn pick_folder() -> Option<String> {
             lparam: 0,
             i_image: 0,
         };
-        let pidl = unsafe { SHBrowseForFolderA(&mut info) };
+        let pidl = unsafe { SHBrowseForFolderW(&mut info) };
         if pidl.is_null() {
             return None;
         }
-        let mut buf = vec![0u8; 1024];
-        let ok = unsafe { SHGetPathFromIDListA(pidl, buf.as_mut_ptr()) };
+        let mut buf = vec![0u16; 1024];
+        let ok = unsafe { SHGetPathFromIDListW(pidl, buf.as_mut_ptr()) };
         unsafe { CoTaskMemFree(pidl as *mut u8) };
         if ok == 0 {
             return None;
         }
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        // 路径为系统 ANSI 编码；用 from_utf8_lossy 兜底
-        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
     }
     #[cfg(target_os = "linux")]
     {
@@ -5834,41 +5873,44 @@ fn pick_folder() -> Option<String> {
 fn pick_file() -> Option<String> {
     #[cfg(windows)]
     {
+        // Unicode 版本，中文路径不乱码
         #[repr(C)]
-        struct OPENFILENAMEA {
+        struct OpenFileNameW {
             l_struct_size: u32,
             hwnd_owner: isize,
             h_instance: isize,
-            lpstr_filter: *const u8,
-            lpstr_custom_filter: *mut u8,
+            lpstr_filter: *const u16,
+            lpstr_custom_filter: *mut u16,
             n_max_cust_filter: u32,
             n_filter_index: u32,
-            lpstr_file: *mut u8,
+            lpstr_file: *mut u16,
             n_max_file: u32,
-            lpstr_file_title: *mut u8,
+            lpstr_file_title: *mut u16,
             n_max_file_title: u32,
-            lpstr_initial_dir: *const u8,
-            lpstr_title: *const u8,
+            lpstr_initial_dir: *const u16,
+            lpstr_title: *const u16,
             flags: u32,
             n_file_offset: u16,
             n_file_extension: u16,
-            lpstr_def_ext: *const u8,
+            lpstr_def_ext: *const u16,
             l_cust_data: isize,
             lpfn_hook: isize,
-            lp_template_name: *const u8,
-            pv_reserved: *mut u8,
+            lp_template_name: *const u16,
+            pv_reserved: *mut u16,
             dw_reserved: u32,
             flags_ex: u32,
         }
         #[link(name = "comdlg32")]
         extern "system" {
-            fn GetOpenFileNameA(info: *mut OPENFILENAMEA) -> i32;
+            fn GetOpenFileNameW(info: *mut OpenFileNameW) -> i32;
         }
-        let mut buf = vec![0u8; 1024];
-        let filter = b"ClamAV database (*.cvd;*.cld)\0*.cvd;*.cld\0All files (*.*)\0*.*\0\0";
-        let title = b"Select a ClamAV database file\0";
-        let mut info = OPENFILENAMEA {
-            l_struct_size: std::mem::size_of::<OPENFILENAMEA>() as u32,
+        let mut buf = vec![0u16; 1024];
+        let filter: Vec<u16> = "ClamAV database (*.cvd;*.cld)\0*.cvd;*.cld\0All files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let title: Vec<u16> = "Select a ClamAV database file\0".encode_utf16().collect();
+        let mut info = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
             hwnd_owner: 0,
             h_instance: 0,
             lpstr_filter: filter.as_ptr(),
@@ -5892,12 +5934,12 @@ fn pick_file() -> Option<String> {
             dw_reserved: 0,
             flags_ex: 0,
         };
-        let ok = unsafe { GetOpenFileNameA(&mut info) };
+        let ok = unsafe { GetOpenFileNameW(&mut info) };
         if ok == 0 {
             return None;
         }
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
     }
     #[cfg(not(windows))]
     {
@@ -6031,7 +6073,10 @@ fn run_cli_if_requested(args: &[String]) -> Option<eframe::Result> {
     }
     if args.iter().any(|a| a == "--clam-status") {
         let data_dir = default_data_dir();
-        let state = State::load(&data_dir);
+        let (state, warn) = State::load(&data_dir);
+        if let Some(w) = warn {
+            println!("{}", w);
+        }
         let dbs = clam_scan_db_dir(Path::new(&state.settings.clamav_db_dir));
         println!("病毒库目录：{}", state.settings.clamav_db_dir);
         if dbs.is_empty() {
@@ -6090,6 +6135,59 @@ fn run_cli_if_requested(args: &[String]) -> Option<eframe::Result> {
     None
 }
 
+/// 弹出系统消息框（Windows）。
+#[cfg(windows)]
+fn msg_box(text: &str, title: &str) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, ty: u32) -> i32;
+    }
+    let t: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let c: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(0, t.as_ptr(), c.as_ptr(), 0x40); // MB_ICONINFORMATION
+    }
+}
+
+/// 单实例：GUI 模式只允许一个窗口，避免两个进程互相覆盖 state.json。
+#[cfg(windows)]
+fn acquire_single_instance(_data_dir: &Path) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    unsafe {
+        match CreateMutexW(None, false, windows::core::w!("Local\\WebGuardLocalConsole")) {
+            Ok(h) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(h);
+                    msg_box("程序已经在运行，请切换到已打开的窗口。", "WebGuard 本地控制台");
+                    false
+                } else {
+                    // HANDLE 没有 Drop，句柄会保持到进程退出
+                    let _ = h;
+                    true
+                }
+            }
+            Err(_) => true,
+        }
+    }
+}
+
+/// 单实例（Linux/macOS）：数据目录下的 lock 文件，进程不存在时视为过期锁。
+#[cfg(not(windows))]
+fn acquire_single_instance(data_dir: &Path) -> bool {
+    let lock = data_dir.join("console.lock");
+    if let Ok(text) = std::fs::read_to_string(&lock) {
+        if let Ok(pid) = text.trim().parse::<u32>() {
+            if Path::new(&format!("/proc/{}", pid)).exists() {
+                return false;
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(&lock, std::process::id().to_string());
+    true
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     if let Some(res) = run_cli_if_requested(&args) {
@@ -6107,7 +6205,10 @@ fn main() -> eframe::Result {
     let shot_mode = screenshot_path.is_some();
 
     let data_dir = default_data_dir();
-    let state = State::load(&data_dir);
+    let (state, startup_note) = State::load(&data_dir);
+    if !shot_mode && !acquire_single_instance(&data_dir) {
+        return Ok(());
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 780.0])
@@ -6143,7 +6244,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             load_cjk_font(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            let mut app = App::new(state, data_dir, screenshot_path);
+            let mut app = App::new(state, data_dir, screenshot_path, startup_note);
             // 便于逐页截图检查（隐藏选项，非用户功能）：SAFEDOG_PAGE=sites|rules|logs|oplogs|scan|settings
             match std::env::var("SAFEDOG_PAGE").as_deref() {
                 Ok("sites") => app.page = Page::Sites,
@@ -6170,8 +6271,17 @@ mod tests {
 
     #[test]
     fn time_format_sane() {
-        assert_eq!(fmt_time(0), "1970-01-01 00:00:00");
-        assert_eq!(fmt_time(1_700_000_000), "2023-11-14 22:13:20");
+        // 本地时区显示，格式必须合法且可区分
+        for t in [0, 1_700_000_000] {
+            let s = fmt_time(t);
+            assert_eq!(s.len(), 19, "{}", s);
+            assert!(
+                chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S").is_ok(),
+                "{}",
+                s
+            );
+        }
+        assert_ne!(fmt_time(0), fmt_time(1_700_000_000));
     }
 
     #[test]

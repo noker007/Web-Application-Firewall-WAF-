@@ -40,7 +40,7 @@
     {"name": "firewall ban duration", "group": "firewall", "value": 30, "unit": "minutes", "source": "reuses cc_freeze_minutes; original string 0xc76a44 建议冻结时长不超过30分钟"},
     {"name": "firewall system backend", "group": "firewall", "value": "Windows: netsh advfirewall firewall add rule (admin); Linux: iptables -A INPUT/OUTPUT (root)"},
     {"name": "iis filter status", "group": "iis", "value": "module files present in the install dir + WebGuardWAF present in applicationHost.config"},
-    {"name": "rewrite version", "group": "product", "value": "1.7.0 (IIS real-time interception module on top of 1.6)"},
+    {"name": "rewrite version", "group": "product", "value": "1.7.1 (data reliability fixes: atomic save, fixed data dir, local time, Unicode dialogs, single instance, ban restore)"},
     {"name": "iis filter module", "group": "iis", "value": "Rust cdylib ISAPI filter (iis-filter crate), exports GetFilterVersion/HttpFilterProc, SF_NOTIFY_PREPROC_HEADERS for HTTP and HTTPS, user-mode (no kernel driver)", "source": "rewrite; structs match mingw-w64 httpfilt.h"},
     {"name": "iis filter install dir", "group": "iis", "value": "%ProgramData%\\WebGuard\\iis (override WEBGUARD_IIS_DIR); filter64.dll / filter32.dll plus waf_rules.json, allow_ips.txt, waf_blocks.log"},
     {"name": "iis filter registration", "group": "iis", "value": "global isapiFilters entry named WebGuardWAF via appcmd set config /section:isapiFilters; requires admin, effective after iisreset"},
