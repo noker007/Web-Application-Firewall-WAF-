@@ -1,0 +1,12 @@
+[package]
+name = "webguard-iis-filter"
+version = "0.1.0"
+edition = "2021"
+description = "ISAPI filter for IIS that applies the WebGuard WAF rules in-process"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

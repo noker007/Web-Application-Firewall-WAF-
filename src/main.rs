@@ -690,31 +690,213 @@ fn remove_system_firewall(r: &FwRule) -> String {
     }
 }
 
-/// IIS 侧过滤模块的状态（静态检查）：IISModule.dll 文件是否存在、
-/// applicationHost.config 里是否注册了它的 ISAPI 过滤器。
-fn iis_module_status() -> String {
-    #[cfg(windows)]
-    {
-        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
-        let inetsrv = Path::new(&windir).join("System32").join("inetsrv");
-        let dll = inetsrv.join("IISModule.dll");
-        let cfg = inetsrv.join("config").join("applicationHost.config");
-        let mut s = String::new();
-        s.push_str(if dll.exists() { "IISModule.dll：已安装。" } else { "IISModule.dll：未安装（实时拦截 IIS 流量需要它）。" });
-        if let Ok(text) = std::fs::read_to_string(&cfg) {
-            let registered = text.to_lowercase().contains("iismodule");
-            s.push_str(if registered {
-                " ISAPI 过滤器：已注册。"
-            } else {
-                " ISAPI 过滤器：未注册。"
-            });
+// ---------------------------------------------------------------- IIS 实时拦截模块
+// 用户态 ISAPI 过滤器（iis-filter crate 构建出的 filter64.dll / filter32.dll），由
+// 本控制台安装到 %ProgramData%\WebGuard\iis 并注册为 IIS 全局 isapiFilters。真正的
+// 请求拦截发生在 IIS 工作进程里，控制台只负责管理模块、下发规则和查看拦截日志。
+
+/// 模块安装目录（可用 WEBGUARD_IIS_DIR 覆盖）。
+fn iis_filter_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("WEBGUARD_IIS_DIR") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d.trim());
         }
-        s
     }
-    #[cfg(not(windows))]
+    let pd = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+    PathBuf::from(pd).join("WebGuard").join("iis")
+}
+
+const IIS_FILTER_NAME: &str = "WebGuardWAF";
+
+/// applicationHost.config 路径。
+fn application_host_config() -> PathBuf {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    Path::new(&windir)
+        .join("System32")
+        .join("inetsrv")
+        .join("config")
+        .join("applicationHost.config")
+}
+
+/// (模块文件是否存在, 过滤器是否已注册)。
+fn iis_filter_status() -> (bool, bool) {
+    let dir = iis_filter_dir();
+    let dll = dir.join("filter64.dll").is_file() || dir.join("filter32.dll").is_file();
+    let registered = std::fs::read_to_string(application_host_config())
+        .map(|t| t.contains(IIS_FILTER_NAME))
+        .unwrap_or(false);
+    (dll, registered)
+}
+
+/// 把内置 WAF 规则导出为 IIS 模块读取的 JSON。
+fn waf_rules_json() -> String {
+    let sigs: Vec<serde_json::Value> = WAF_SIGS
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "category": s.category,
+                "rule": s.rule,
+                "attack": s.attack,
+                "risk": s.risk,
+                "desc": s.desc,
+                "needles": s.needles,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({"version": 1, "sigs": sigs})).unwrap_or_default()
+}
+
+/// 在程序附近找过滤器 DLL（安装目录、dist 目录等）。
+fn find_filter_dll(x86: bool) -> Option<PathBuf> {
+    let name = if x86 { "filter32.dll" } else { "filter64.dll" };
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            cands.push(d.join(name));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        cands.push(cwd.join("iis-filter").join("dist").join(name));
+    }
+    cands.into_iter().find(|p| p.is_file())
+}
+
+/// 安装/更新 IIS 模块：复制 DLL、写规则与白名单、注册全局过滤器。
+fn install_iis_filter(src: &Path, x86: bool) -> String {
+    let dir = iis_filter_dir();
+    let mut out = String::new();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return format!("创建目录 {} 失败：{}", dir.display(), e);
+    }
+    let name = if x86 { "filter32.dll" } else { "filter64.dll" };
+    let dst = dir.join(name);
+    match std::fs::copy(src, &dst) {
+        Ok(_) => out.push_str(&format!("已复制模块：{}\n", dst.display())),
+        Err(e) => return format!("复制模块失败（需要管理员权限）：{}", e),
+    }
+    let _ = std::fs::write(dir.join("waf_rules.json"), waf_rules_json());
+    out.push_str("已写入规则文件 waf_rules.json。\n");
+    if !dir.join("allow_ips.txt").exists() {
+        let _ = std::fs::write(
+            dir.join("allow_ips.txt"),
+            "# 每行一个放行的 IP 或 CIDR\n127.0.0.1\n::1\n",
+        );
+    }
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    let appcmd = Path::new(&windir).join("System32").join("inetsrv").join("appcmd.exe");
+    if !appcmd.is_file() {
+        out.push_str("未找到 IIS（appcmd.exe）：模块文件已复制，但过滤器未注册。\n");
+        return out;
+    }
+    let _ = std::process::Command::new(&appcmd)
+        .args(["set", "config", "/section:isapiFilters", &format!("/-[name='{}']", IIS_FILTER_NAME)])
+        .output();
+    let expr = format!("/+[name='{}',path='{}']", IIS_FILTER_NAME, dst.display());
+    match std::process::Command::new(&appcmd)
+        .args(["set", "config", "/section:isapiFilters", &expr])
+        .output()
     {
-        "非 Windows：IIS 模块不适用；Apache 侧需要对应模块才能实时拦截。".to_string()
+        Ok(o) => {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            if o.status.success() {
+                out.push_str(&format!(
+                    "已注册全局 ISAPI 过滤器 {}，执行 iisreset 后生效。\n{}",
+                    IIS_FILTER_NAME,
+                    text.trim()
+                ));
+            } else {
+                out.push_str(&format!("注册失败（需要管理员权限）：{}\n", text.trim()));
+            }
+        }
+        Err(e) => out.push_str(&format!("无法运行 appcmd：{}\n", e)),
     }
+    out
+}
+
+/// 卸载：从 IIS 配置移除过滤器（保留规则、日志等文件）。
+fn uninstall_iis_filter() -> String {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    let appcmd = Path::new(&windir).join("System32").join("inetsrv").join("appcmd.exe");
+    if !appcmd.is_file() {
+        return "未找到 IIS（appcmd.exe）。".into();
+    }
+    match std::process::Command::new(&appcmd)
+        .args(["set", "config", "/section:isapiFilters", &format!("/-[name='{}']", IIS_FILTER_NAME)])
+        .output()
+    {
+        Ok(o) => {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            if o.status.success() {
+                format!(
+                    "已从 IIS 配置移除过滤器 {}，执行 iisreset 后生效。\n{}",
+                    IIS_FILTER_NAME,
+                    text.trim()
+                )
+            } else {
+                format!("移除失败（需要管理员权限）：{}", text.trim())
+            }
+        }
+        Err(e) => format!("无法运行 appcmd：{}", e),
+    }
+}
+
+/// IIS 模块的一条拦截记录。
+struct IisBlock {
+    time: String,
+    ip: String,
+    method: String,
+    url: String,
+    rule: String,
+}
+
+/// 增量读取模块的拦截日志（epoch \t IP \t 方法 \t URL \t 规则）。
+fn read_iis_blocks(path: &Path, offset: &mut u64) -> Vec<IisBlock> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else {
+        return Vec::new();
+    };
+    if *offset > len {
+        *offset = 0;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    if f.seek(SeekFrom::Start(*offset)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let Some(last_nl) = text.rfind('\n') else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text[..last_nl].lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() >= 5 {
+            if let Ok(ts) = cols[0].parse::<i64>() {
+                out.push(IisBlock {
+                    time: fmt_time(ts),
+                    ip: cols[1].to_string(),
+                    method: cols[2].to_string(),
+                    url: cols[3].to_string(),
+                    rule: cols[4].to_string(),
+                });
+            }
+        }
+    }
+    *offset += (last_nl + 1) as u64;
+    out
 }
 
 // ---------------------------------------------------------------- CC 防护引擎
@@ -2362,7 +2544,13 @@ struct App {
     fw_note: String,
     fw_output: String,
     fw_conns: Vec<NetConn>,
-    iis_status: String,
+    // IIS 实时拦截模块
+    iis_output: String,
+    iis_log_offset: u64,
+    iis_blocks: Vec<IisBlock>,
+    iis_dll_path: String,
+    iis_x86: bool,
+    iis_last_tick: i64,
     // 网页防篡改（已并入网站管理）
     ft_info: String,
     ft_diffs: Vec<FtDiff>,
@@ -2443,7 +2631,14 @@ impl App {
             fw_note: String::new(),
             fw_output: String::new(),
             fw_conns: Vec::new(),
-            iis_status: String::new(),
+            iis_output: String::new(),
+            iis_log_offset: 0,
+            iis_blocks: Vec::new(),
+            iis_dll_path: find_filter_dll(false)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            iis_x86: false,
+            iis_last_tick: 0,
             ft_info: String::new(),
             ft_diffs: Vec::new(),
             ft_open_root: None,
@@ -3548,6 +3743,108 @@ impl App {
             });
         });
 
+        // ---- IIS 实时拦截模块
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(RichText::new("IIS 实时拦截模块").strong());
+        ui.label(
+            RichText::new("在 IIS 工作进程内直接拦截请求（用户态 ISAPI 过滤器，不含内核驱动）。安装/卸载需要管理员权限，执行 iisreset 后生效。")
+                .size(12.0)
+                .color(Color32::from_rgb(0x9a, 0xa7, 0xb5)),
+        );
+        let (dll_ok, registered) = iis_filter_status();
+        ui.label(format!(
+            "模块文件：{}    过滤器注册：{}    安装目录：{}",
+            if dll_ok { "已安装" } else { "未安装" },
+            if registered { "已注册" } else { "未注册" },
+            iis_filter_dir().display()
+        ));
+        ui.horizontal(|ui| {
+            ui.label("模块 DLL");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.iis_dll_path)
+                    .desired_width(400.0)
+                    .hint_text("filter64.dll 路径"),
+            );
+            ui.checkbox(&mut self.iis_x86, "32 位 IIS 工作进程");
+            if ui.button("自动查找").clicked() {
+                if let Some(p) = find_filter_dll(self.iis_x86) {
+                    self.iis_dll_path = p.to_string_lossy().into_owned();
+                }
+            }
+        });
+        #[cfg(windows)]
+        {
+            if !is_admin() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("当前不是管理员权限，安装/卸载会失败。")
+                            .color(Color32::from_rgb(0xe5, 0x6b, 0x5c)),
+                    );
+                    if ui.button("以管理员身份重启").clicked() {
+                        restart_elevated();
+                    }
+                });
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui.button("安装/更新模块").clicked() {
+                let src = self.iis_dll_path.trim().to_string();
+                if src.is_empty() || !Path::new(&src).is_file() {
+                    self.flash("请先选择存在的模块 DLL（可点「自动查找」）。");
+                } else {
+                    self.iis_output = install_iis_filter(Path::new(&src), self.iis_x86);
+                    self.flash("IIS 模块安装结果见下方输出。");
+                    self.oplog("IIS 模块：安装/更新");
+                }
+            }
+            if ui.button("卸载模块").clicked() {
+                self.iis_output = uninstall_iis_filter();
+                self.oplog("IIS 模块：卸载");
+            }
+            if ui.button("导出规则文件").clicked() {
+                let p = self.data_dir.join("waf_rules.json");
+                let _ = std::fs::create_dir_all(&self.data_dir);
+                match std::fs::write(&p, waf_rules_json()) {
+                    Ok(_) => self.flash(&format!("规则已导出：{}", p.display())),
+                    Err(e) => self.flash(&format!("导出失败：{}", e)),
+                }
+            }
+        });
+        if !self.iis_output.is_empty() {
+            ui.add(
+                egui::Label::new(RichText::new(&self.iis_output).monospace().size(12.0))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("IIS 拦截记录").strong());
+        ScrollArea::vertical().id_salt("iis_blocks").max_height(160.0).show(ui, |ui| {
+            egui::Grid::new("iis_blocks_grid").striped(true).num_columns(5).show(ui, |ui| {
+                for h in ["时间", "来源IP", "方法", "URL", "命中规则"] {
+                    ui.label(RichText::new(h).strong());
+                }
+                ui.end_row();
+                if self.iis_blocks.is_empty() {
+                    ui.label("-");
+                    ui.label("-");
+                    ui.label("-");
+                    ui.label("暂无模块拦截记录。");
+                    ui.label("-");
+                    ui.end_row();
+                }
+                for b in self.iis_blocks.iter().rev().take(100) {
+                    ui.label(&b.time);
+                    ui.label(&b.ip);
+                    ui.label(&b.method);
+                    ui.label(&b.url);
+                    ui.label(&b.rule);
+                    ui.end_row();
+                }
+            });
+        });
+
         ui.add_space(14.0);
         ui.separator();
         ui.add_space(6.0);
@@ -4457,9 +4754,6 @@ impl App {
                         self.fw_conns = list_connections();
                         self.fw_output = format!("已读取 {} 条连接。", self.fw_conns.len());
                     }
-                    if ui.button("读取 IIS 模块状态").clicked() {
-                        self.iis_status = iis_module_status();
-                    }
                 });
             });
 
@@ -4622,9 +4916,6 @@ impl App {
         if !self.fw_output.is_empty() {
             ui.label(RichText::new(&self.fw_output).monospace().size(12.0));
         }
-        if !self.iis_status.is_empty() {
-            ui.label(RichText::new(format!("IIS 过滤模块：{}", self.iis_status)).size(12.0));
-        }
     }
 
     /// 临时封禁一个 IP：写进封禁表，并在系统防火墙上加一条拦截规则（尽力而为）。
@@ -4769,6 +5060,25 @@ impl App {
                 self.state.logs.drain(0..n);
             }
             self.save();
+        }
+    }
+
+    /// 每秒跑一次：读取 IIS 模块拦截日志的新行。
+    fn iis_tick(&mut self) {
+        let now = now_secs();
+        if now == self.iis_last_tick {
+            return;
+        }
+        self.iis_last_tick = now;
+        let path = iis_filter_dir().join("waf_blocks.log");
+        let new = read_iis_blocks(&path, &mut self.iis_log_offset);
+        if new.is_empty() {
+            return;
+        }
+        self.iis_blocks.extend(new);
+        if self.iis_blocks.len() > 500 {
+            let n = self.iis_blocks.len() - 500;
+            self.iis_blocks.drain(0..n);
         }
     }
 
@@ -5958,9 +6268,15 @@ impl eframe::App for App {
         self.cc_tick();
         self.ft_tick();
         self.waf_tick();
+        self.iis_tick();
         self.clam_poll();
         self.wu_poll();
-        if self.state.settings.cc_log_enabled || self.waf_auto || self.clam.busy || self.wu.busy {
+        if self.state.settings.cc_log_enabled
+            || self.waf_auto
+            || self.clam.busy
+            || self.wu.busy
+            || self.page == Page::Waf
+        {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         self.ui_main(ctx);

@@ -270,6 +270,26 @@ AutoScan=0             自动扫描档位
 - 离线导入：校验 `.cvd/.cld` 头部 → 旧库备份为 `<name>.bak-<时间>` →
   拷贝到病毒库目录。
 
+## IIS 实时拦截模块（1.7 新增）
+
+- 结构：`iis-filter/` 是独立的 Rust cdylib crate（ISAPI 过滤器），导出
+  `GetFilterVersion` / `HttpFilterProc`，注册 `SF_NOTIFY_PREPROC_HEADERS`
+  （HTTP 与 HTTPS），在 IIS 工作进程内对每个请求套用 WAF 规则，命中即返回
+  403 并写拦截日志。属于用户态过滤器，不含内核驱动。
+- 布局与 `httpfilt.h` 一致（mingw-w64 的头文件为准：HTTP_FILTER_CONTEXT /
+  HTTP_FILTER_PREPROC_HEADERS / HTTP_FILTER_VERSION，状态码 0x08000000 系列）。
+- 配置与日志都放在 DLL 同目录：
+  - `waf_rules.json`：规则，由控制台按内置 `WAF_SIGS` 导出；
+  - `allow_ips.txt`：放行 IP/CIDR，每行一个；
+  - `waf_blocks.log`：拦截记录（epoch 秒、IP、方法、URL、命中规则，TSV）。
+- 控制台：「WAF 检测」页的「IIS 实时拦截模块」区：显示模块文件与注册状态，
+  安装/更新（复制 DLL 到 `%ProgramData%\WebGuard\iis`，用 `appcmd` 注册全局
+  `isapiFilters`）、卸载、导出规则、增量读取拦截记录。安装/卸载需要管理员
+  权限，`iisreset` 后生效。
+- 位宽：32/64 位 IIS 工作进程需要对应位宽的 DLL；32 位构建需要
+  `rustup target add i686-pc-windows-gnu` 和 32 位 mingw。
+- 说明：没有安装 IIS 的机器也能构建模块，但只能在真实 IIS 环境里验证拦截效果。
+
 ## 数值一览
 
 见 mechanics.json（同一份数值的机器可读版）。
