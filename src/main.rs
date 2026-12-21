@@ -296,6 +296,8 @@ struct ScanResult {
     hit: String,
     size_kb: u64,
     quarantined: bool,
+    /// 内存扫描结果（不是文件，不能隔离）
+    in_memory: bool,
 }
 
 // ---------------------------------------------------------------- 主机防火墙
@@ -1749,6 +1751,7 @@ fn scan_dir(root: &Path, exts: &HashSet<String>) -> (Vec<ScanResult>, usize, usi
                     hit: format!("{}（{}）", pat.desc, pat.needle),
                     size_kb: size / 1024,
                     quarantined: false,
+                    in_memory: false,
                 });
             }
         }
@@ -1758,6 +1761,188 @@ fn scan_dir(root: &Path, exts: &HashSet<String>) -> (Vec<ScanResult>, usize, usi
     }
     results.sort_by(|a, b| risk_rank(&b.risk).cmp(&risk_rank(&a.risk)).then(a.path.cmp(&b.path)));
     (results, scanned, skipped_big)
+}
+
+/// 未指定扫描目录时使用的系统关键目录。
+fn system_scan_dirs() -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    #[cfg(windows)]
+    {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+        let pd = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+        for p in ["System32", "SysWOW64", "Temp"] {
+            v.push(Path::new(&windir).join(p).to_string_lossy().into_owned());
+        }
+        v.push(pd.clone());
+        for k in ["TEMP", "TMP", "APPDATA", "LOCALAPPDATA"] {
+            if let Ok(d) = std::env::var(k) {
+                v.push(d);
+            }
+        }
+        if let Ok(a) = std::env::var("APPDATA") {
+            v.push(format!(r"{}\Microsoft\Windows\Start Menu\Programs\Startup", a));
+        }
+        v.push(format!(r"{}\Microsoft\Windows\Start Menu\Programs\Startup", pd));
+    }
+    #[cfg(not(windows))]
+    {
+        for p in ["/tmp", "/var/tmp", "/etc", "/usr/local/bin", "/var/www"] {
+            v.push(p.to_string());
+        }
+    }
+    v.retain(|p| Path::new(p).is_dir());
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// 扫描 Windows 进程内存里的常见 webshell/命令执行特征。
+/// 返回 (结果, 实际打开的进程数)；读不到的区域直接跳过。
+#[cfg(windows)]
+fn scan_memory() -> (Vec<ScanResult>, usize) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Memory::{
+        VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
+    };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
+
+    // 只扫可能承载脚本的宿主进程，避免扫整个系统
+    const HOSTS: &[&str] = &[
+        "w3wp.exe",
+        "httpd.exe",
+        "php-cgi.exe",
+        "php.exe",
+        "nginx.exe",
+        "java.exe",
+        "dotnet.exe",
+        "powershell.exe",
+        "cmd.exe",
+        "mysqld.exe",
+        "sqlservr.exe",
+        "python.exe",
+    ];
+    const PER_PROC_CAP: u64 = 256 * 1024 * 1024;
+    let mut results = Vec::new();
+    let mut opened = 0usize;
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return (results, 0);
+        };
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut pe).is_ok() {
+            loop {
+                let name = String::from_utf16_lossy(&pe.szExeFile)
+                    .trim_end_matches('\0')
+                    .to_lowercase();
+                let pid = pe.th32ProcessID;
+                if HOSTS.contains(&name.as_str()) {
+                    if let Ok(handle) = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid) {
+                        opened += 1;
+                        let mut addr: usize = 0;
+                        let mut hits: Vec<&'static ScanPattern> = Vec::new();
+                        let mut scanned_bytes: u64 = 0;
+                        loop {
+                            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                            let n = VirtualQueryEx(
+                                handle,
+                                Some(addr as *const _),
+                                &mut mbi,
+                                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                            );
+                            if n == 0 {
+                                break;
+                            }
+                            let base = mbi.BaseAddress as usize;
+                            let size = mbi.RegionSize;
+                            if size == 0 {
+                                break;
+                            }
+                            let readable = (mbi.Protect.0 & (PAGE_NOACCESS.0 | PAGE_GUARD.0)) == 0;
+                            if mbi.State == MEM_COMMIT && readable && scanned_bytes < PER_PROC_CAP {
+                                let mut chunk = vec![0u8; 1024 * 1024];
+                                let mut off = 0usize;
+                                while off < size && scanned_bytes < PER_PROC_CAP {
+                                    let want = (size - off).min(chunk.len());
+                                    let mut got = 0usize;
+                                    if ReadProcessMemory(
+                                        handle,
+                                        (base + off) as *const _,
+                                        chunk.as_mut_ptr() as *mut _,
+                                        want,
+                                        Some(&mut got),
+                                    )
+                                    .is_ok()
+                                        && got > 0
+                                    {
+                                        scanned_bytes += got as u64;
+                                        let data = &chunk[..got];
+                                        for pat in SCAN_PATTERNS.iter().filter(|p| p.risk == "高") {
+                                            let needle = pat.needle.as_bytes();
+                                            if !hits.iter().any(|h| h.desc == pat.desc)
+                                                && data.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+                                            {
+                                                hits.push(pat);
+                                            }
+                                        }
+                                    }
+                                    off += want;
+                                }
+                            }
+                            addr = base.saturating_add(size);
+                            if addr <= base {
+                                break;
+                            }
+                        }
+                        let _ = CloseHandle(handle);
+                        for pat in hits {
+                            results.push(ScanResult {
+                                path: format!("PID {} {}", pid, name),
+                                risk: pat.risk.to_string(),
+                                hit: format!("内存中命中：{}（{}）", pat.desc, pat.needle),
+                                size_kb: 0,
+                                quarantined: false,
+                                in_memory: true,
+                            });
+                        }
+                    }
+                }
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    results.sort_by(|a, b| risk_rank(&b.risk).cmp(&risk_rank(&a.risk)).then(a.path.cmp(&b.path)));
+    (results, opened)
+}
+
+#[cfg(not(windows))]
+fn scan_memory() -> (Vec<ScanResult>, usize) {
+    (Vec::new(), 0)
+}
+
+/// 默认扫描（未指定目录）：内存 + 系统关键目录。
+/// 返回 (结果, 检查文件数, 跳过超大文件数, 打开的进程数, 系统目录数)。
+fn default_scan(exts: &HashSet<String>) -> (Vec<ScanResult>, usize, usize, usize, usize) {
+    let (mem_results, procs) = scan_memory();
+    let mut results = mem_results;
+    let mut scanned = 0usize;
+    let mut skipped = 0usize;
+    let dirs = system_scan_dirs();
+    for d in &dirs {
+        let (r, s, k) = scan_dir(Path::new(d), exts);
+        scanned += s;
+        skipped += k;
+        results.extend(r);
+    }
+    results.sort_by(|a, b| risk_rank(&b.risk).cmp(&risk_rank(&a.risk)).then(a.path.cmp(&b.path)));
+    (results, scanned, skipped, procs, dirs.len())
 }
 
 // ---------------------------------------------------------------- WAF 请求检测
@@ -4345,6 +4530,13 @@ impl App {
             self.flash("请先填写 freshclam 路径。");
             return;
         }
+        if !Path::new(&exe).is_file() {
+            self.flash(&format!(
+                "找不到 freshclam：{}。请先安装 ClamAV，或点「浏览」选择 freshclam.exe 的实际路径。",
+                exe
+            ));
+            return;
+        }
         let conf_path = self.data_dir.join("freshclam.conf");
         let conf = freshclam_conf(
             Path::new(&self.state.settings.clamav_db_dir),
@@ -4445,6 +4637,12 @@ impl App {
                     changed |= ui
                         .add(egui::TextEdit::singleline(&mut self.state.settings.freshclam_path).desired_width(330.0))
                         .changed();
+                    if ui.button("浏览").clicked() {
+                        if let Some(p) = pick_file() {
+                            self.state.settings.freshclam_path = p;
+                            changed = true;
+                        }
+                    }
                     ui.label("病毒库目录");
                     changed |= ui
                         .add(egui::TextEdit::singleline(&mut self.state.settings.clamav_db_dir).desired_width(300.0))
@@ -5304,14 +5502,14 @@ impl App {
     fn page_scan(&mut self, ui: &mut Ui) {
         ui.heading("木马扫描");
         ui.add_space(4.0);
-        ui.label("在本地目录中扫描脚本文件，查找一句话后门、动态执行等木马特征；隔离会把文件复制到隔离区并改名，不删除原文件。");
+        ui.label("在本地目录中扫描脚本文件，查找一句话后门、动态执行等木马特征；隔离会把文件复制到隔离区并改名，不删除原文件。目录留空时默认扫描内存（Windows 进程）与系统关键目录（System32、SysWOW64、Windows\\Temp、ProgramData、用户临时目录、启动目录）。");
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.label("扫描目录");
             ui.add(
                 egui::TextEdit::singleline(&mut self.scan_path_input)
                     .desired_width(420.0)
-                    .hint_text(scan_hint()),
+                    .hint_text(format!("{}（留空 = 内存 + 系统关键目录）", scan_hint())),
             );
             if ui.button("浏览选择").clicked() {
                 if let Some(p) = pick_folder() {
@@ -5352,8 +5550,16 @@ impl App {
                         ui.label(&r.path);
                         ui.label(&r.hit);
                         ui.label(format!("{}", r.size_kb));
-                        ui.label(if r.quarantined { "已隔离" } else { "未处理" });
-                        if !r.quarantined && ui.button("隔离").clicked() {
+                        ui.label(if r.in_memory {
+                            "内存"
+                        } else if r.quarantined {
+                            "已隔离"
+                        } else {
+                            "未处理"
+                        });
+                        if r.in_memory {
+                            ui.label("-");
+                        } else if !r.quarantined && ui.button("隔离").clicked() {
                             quar_idx = Some(i);
                         } else {
                             ui.label("-");
@@ -5378,7 +5584,11 @@ impl App {
 
     fn run_scan(&mut self) {
         let root = self.scan_path_input.trim().to_string();
-        if root.is_empty() || !Path::new(&root).is_dir() {
+        if root.is_empty() {
+            self.run_default_scan();
+            return;
+        }
+        if !Path::new(&root).is_dir() {
             self.scan_info = "扫描目录不存在，请填写一个真实存在的文件夹路径。".into();
             self.flash("扫描目录不存在。");
             return;
@@ -5403,6 +5613,33 @@ impl App {
         if self.state.settings.auto_scan == 2 {
             self.flash("已按设置档位完成扫描。请在结果中手动点击“隔离”处理风险文件（本版不会自动删除）。");
         }
+    }
+
+    /// 未指定目录：默认扫描内存（Windows）与系统关键目录。
+    fn run_default_scan(&mut self) {
+        let exts: HashSet<String> = self
+            .scan_ext_input
+            .split(',')
+            .map(|s| s.trim().trim_start_matches('.').to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (results, scanned, skipped, procs, dirs) = default_scan(&exts);
+        let high = results.iter().filter(|r| r.risk == "高").count();
+        self.state.scan_results = results;
+        let n = self.state.scan_results.len();
+        self.scan_info = if cfg!(windows) {
+            format!(
+                "未指定目录：已扫描内存（{} 个进程）与 {} 个系统关键目录（检查 {} 个文件，跳过超大 {} 个），发现风险 {} 个（高风险 {} 个）。",
+                procs, dirs, scanned, skipped, n, high
+            )
+        } else {
+            format!(
+                "未指定目录：已扫描 {} 个系统关键目录（检查 {} 个文件，跳过超大 {} 个），发现风险 {} 个（高风险 {} 个）。",
+                dirs, scanned, skipped, n, high
+            )
+        };
+        self.oplog("木马扫描（默认：内存 + 系统关键目录）");
+        self.save();
     }
 
     fn quarantine(&mut self, idx: usize) {
@@ -5709,7 +5946,7 @@ fn load_cjk_font(ctx: &Context) {
     }
 }
 
-const CLI_USAGE: &str = "用法:\n  safedog-local-console                      打开图形界面（Linux 需要桌面环境或 Xvfb）\n  safedog-local-console --scan <目录> [--exts asp,php,...]   只扫描不打开界面（Linux 服务器无桌面时用）\n  safedog-local-console --detect-sites       列出自动识别到的 IIS/Apache 站点\n  safedog-local-console --wu-scan            只查询 Windows 补丁（需 Windows）\n  safedog-local-console --clam-status        显示 ClamAV 病毒库版本（需配置库目录）\n环境变量: SAFEDOG_DATA_DIR=数据目录  SAFEDOG_APACHE_CONF=Apache 主配置文件路径";
+const CLI_USAGE: &str = "用法:\n  safedog-local-console                      打开图形界面（Linux 需要桌面环境或 Xvfb）\n  safedog-local-console --scan <目录> [--exts asp,php,...]   只扫描不打开界面（Linux 服务器无桌面时用）\n  safedog-local-console --scan-default [--exts ...]          不指定目录：扫描内存（Windows）+ 系统关键目录\n  safedog-local-console --detect-sites       列出自动识别到的 IIS/Apache 站点\n  safedog-local-console --wu-scan            只查询 Windows 补丁（需 Windows）\n  safedog-local-console --clam-status        显示 ClamAV 病毒库版本（需配置库目录）\n环境变量: SAFEDOG_DATA_DIR=数据目录  SAFEDOG_APACHE_CONF=Apache 主配置文件路径";
 
 fn run_cli_if_requested(args: &[String]) -> Option<eframe::Result> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -5753,6 +5990,43 @@ fn run_cli_if_requested(args: &[String]) -> Option<eframe::Result> {
         }
         #[cfg(not(windows))]
         println!("系统补丁仅支持 Windows。");
+        return Some(Ok(()));
+    }
+    if args.iter().any(|a| a == "--scan-default") {
+        let mut exts_arg: Option<String> = None;
+        let mut i = 1;
+        while i < args.len() {
+            let a = &args[i];
+            if a == "--exts" && i + 1 < args.len() {
+                exts_arg = Some(args[i + 1].clone());
+            } else if let Some(v) = a.strip_prefix("--exts=") {
+                exts_arg = Some(v.to_string());
+            }
+            i += 1;
+        }
+        let exts: HashSet<String> = match &exts_arg {
+            Some(s) => s
+                .split(',')
+                .map(|x| x.trim().trim_start_matches('.').to_lowercase())
+                .filter(|x| !x.is_empty())
+                .collect(),
+            None => "asp,aspx,php,jsp,asa,cer,cdx,ashx,asmx,shtml"
+                .split(',')
+                .map(|s| s.to_string())
+                .collect(),
+        };
+        let (results, scanned, skipped, procs, dirs) = default_scan(&exts);
+        println!(
+            "默认扫描：内存进程 {} 个，系统目录 {} 个；检查文件 {}，跳过超大 {}；发现风险 {}",
+            procs,
+            dirs,
+            scanned,
+            skipped,
+            results.len()
+        );
+        for r in &results {
+            println!("[{}] {}\t{}（{} KB）", r.risk, r.path, r.hit, r.size_kb);
+        }
         return Some(Ok(()));
     }
     if args.iter().any(|a| a == "--clam-status") {

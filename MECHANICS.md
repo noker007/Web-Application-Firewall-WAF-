@@ -290,6 +290,17 @@ AutoScan=0             自动扫描档位
   `rustup target add i686-pc-windows-gnu` 和 32 位 mingw。
 - 说明：没有安装 IIS 的机器也能构建模块，但只能在真实 IIS 环境里验证拦截效果。
 
+### 1.7 补充：木马扫描默认目标
+
+- 扫描目录留空时，默认扫描内存（Windows）与系统关键目录：System32、
+  SysWOW64、Windows\Temp、ProgramData、TEMP/TMP、APPDATA、LOCALAPPDATA、
+  用户与全局启动目录（非 Windows 为 /tmp、/var/tmp、/etc 等）。
+- 内存扫描：Toolhelp32 枚举进程，只扫脚本宿主（w3wp、httpd、php-cgi、java、
+  dotnet、powershell、cmd、mysql 等），OpenProcess + VirtualQueryEx +
+  ReadProcessMemory 读取可读的已提交区域，只匹配高危 webshell 特征，
+  每进程最多 256 MB。需要相应权限，读不到的区域跳过；结果不可隔离。
+- 命令行：`--scan-default [--exts ...]` 可在无界面环境执行同一逻辑。
+
 ## 数值一览
 
 见 mechanics.json（同一份数值的机器可读版）。
